@@ -5,6 +5,10 @@
 2. Jalb picks an engine, adds the task to the list and starts downloading.
 3. Watch progress, speed and time left on the download card.
 
+Video downloads prefer MP4 (H.264 video + AAC audio) for compatibility. If a
+site or requested quality has no MP4 streams, Jalb falls back to the best
+available format, which may be WebM. Audio-only downloads are converted to MP3.
+
 URLs must be full `http` or `https` addresses. Invalid links show an error
 under the field and the text stays in place so you can fix it.
 

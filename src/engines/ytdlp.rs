@@ -229,11 +229,9 @@ pub fn build_args(
         args.push("-x".into());
         args.push("--audio-format".into());
         args.push("mp3".into());
-    } else if let Some(height) = parse_quality_height(quality) {
+    } else {
         args.push("-f".into());
-        args.push(format!(
-            "bestvideo[height<=?{height}]+bestaudio/best[height<=?{height}]"
-        ));
+        args.push(format_selector(parse_quality_height(quality)));
     }
     if options.subtitles {
         args.push("--write-subs".into());
@@ -260,6 +258,21 @@ pub fn build_probe_args(url: &str) -> Vec<String> {
         "--".into(),
         url.trim().to_string(),
     ]
+}
+
+/// Prefers MP4 (H.264 video + AAC audio) for broad player compatibility and
+/// falls back to other MP4 streams, then to whatever is best available.
+pub fn format_selector(height: Option<u32>) -> String {
+    let height_filter = height
+        .map(|value| format!("[height<=?{value}]"))
+        .unwrap_or_default();
+    format!(
+        "bv*[vcodec^=avc1]{height_filter}+ba[acodec^=mp4a]/\
+         b[vcodec^=avc1]{height_filter}/\
+         bv*[ext=mp4]{height_filter}+ba[ext=m4a]/\
+         b[ext=mp4]{height_filter}/\
+         bv*{height_filter}+ba/b{height_filter}"
+    )
 }
 
 fn parse_quality_height(quality: &str) -> Option<u32> {
@@ -626,7 +639,11 @@ mod tests {
         assert!(args.contains(&"-f".to_string()));
         assert!(
             args.iter()
-                .any(|a| a == "bestvideo[height<=?1080]+bestaudio/best[height<=?1080]")
+                .any(|a| a == &format_selector(Some(1080)) && a.contains("[height<=?1080]"))
+        );
+        assert!(
+            args.iter()
+                .any(|a| a.contains("avc1") && a.contains("mp4a") && a.contains("ext=mp4"))
         );
         assert!(
             args.windows(2)
@@ -644,6 +661,17 @@ mod tests {
             args.windows(2)
                 .any(|w| w[0] == "--encoding" && w[1] == "utf-8")
         );
+    }
+
+    #[test]
+    fn format_selector_prefers_mp4_without_quality_limit() {
+        let selector = format_selector(None);
+        assert!(selector.starts_with("bv*[vcodec^=avc1]+ba[acodec^=mp4a]/"));
+        assert!(selector.contains("/b[ext=mp4]/"));
+        assert!(!selector.contains("height"));
+        let limited = format_selector(Some(720));
+        assert!(limited.contains("bv*[vcodec^=avc1][height<=?720]+ba[acodec^=mp4a]/"));
+        assert!(limited.ends_with("bv*[height<=?720]+ba/b[height<=?720]"));
     }
 
     #[test]

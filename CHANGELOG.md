@@ -40,6 +40,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
   `Event::SettingsChanged` and `Command::UpdateSettings`; `Event::Failed`
   carries only the error code and details, and `Command::Remove` keeps the
   downloaded file
+- Video downloads prefer MP4 (H.264 video + AAC audio) and only fall back to
+  other containers such as WebM when MP4 is not available
 
 ### Fixed
 - Register the full icon catalog (`gpui_kit_assets::AllAssets`) so every
