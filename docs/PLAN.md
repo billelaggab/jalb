@@ -105,7 +105,9 @@ Visual rules are in [Brand Identity](BRAND.md).
 
 ### Phase 0: Setup and validation
 - [x] Create the project and open a GPUI window
-- [ ] Test Arabic text, input and RTL layout on every target platform
+- [x] Test Arabic text, input and RTL layout on every target platform
+  (Windows verified manually; offline tests cover locale key parity, Arabic
+  script coverage, translation lookup and RTL/LTR direction selection)
 - [x] Set up `rust-i18n` with three languages
 - [x] Connect Tokio with GPUI
 

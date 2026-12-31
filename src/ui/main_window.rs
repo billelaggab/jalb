@@ -1632,4 +1632,156 @@ mod tests {
         assert_eq!(speed_text(0), "");
         assert_eq!(speed_text(500), "500");
     }
+
+    fn parse_flat_yaml(source: &str) -> Vec<(String, String)> {
+        let mut stack: Vec<(usize, String)> = Vec::new();
+        let mut entries = Vec::new();
+        for line in source.lines() {
+            let line = line.trim_end();
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - trimmed.len();
+            let (key, value) = trimmed
+                .split_once(':')
+                .unwrap_or_else(|| panic!("invalid locale line: {line}"));
+            let key = key.trim();
+            let value = value.trim();
+            while stack.last().is_some_and(|(level, _)| *level >= indent) {
+                stack.pop();
+            }
+            if value.is_empty() {
+                stack.push((indent, key.to_string()));
+            } else {
+                let mut path: Vec<&str> = stack.iter().map(|(_, part)| part.as_str()).collect();
+                path.push(key);
+                entries.push((path.join("."), value.trim_matches('"').to_string()));
+            }
+        }
+        entries
+    }
+
+    fn locale_catalogs() -> Vec<(&'static str, Vec<(String, String)>)> {
+        SUPPORTED_LANGUAGES
+            .into_iter()
+            .map(|code| {
+                let source = match code {
+                    "en" => include_str!("../../locales/en.yml"),
+                    "ar" => include_str!("../../locales/ar.yml"),
+                    "fr" => include_str!("../../locales/fr.yml"),
+                    other => panic!("no embedded locale for {other}"),
+                };
+                (code, parse_flat_yaml(source))
+            })
+            .collect()
+    }
+
+    fn placeholders(value: &str) -> Vec<&str> {
+        let mut names = Vec::new();
+        let mut rest = value;
+        while let Some(start) = rest.find("%{") {
+            rest = &rest[start + 2..];
+            let Some(end) = rest.find('}') else {
+                break;
+            };
+            names.push(&rest[..end]);
+            rest = &rest[end + 1..];
+        }
+        names.sort_unstable();
+        names
+    }
+
+    fn contains_arabic(value: &str) -> bool {
+        value
+            .chars()
+            .any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch))
+    }
+
+    #[test]
+    fn locale_catalogs_match_keys_and_placeholders() {
+        let catalogs = locale_catalogs();
+        let (_, english) = &catalogs[0];
+        for (key, english_value) in english {
+            assert!(
+                !english_value.trim().is_empty(),
+                "empty English value for {key}"
+            );
+            for (code, catalog) in &catalogs[1..] {
+                let Some((_, value)) = catalog.iter().find(|(entry, _)| entry == key) else {
+                    panic!("locale `{code}` is missing key `{key}`");
+                };
+                assert!(!value.trim().is_empty(), "empty `{code}` value for {key}");
+                assert_eq!(
+                    placeholders(english_value),
+                    placeholders(value),
+                    "placeholder mismatch for `{key}` in `{code}`"
+                );
+            }
+        }
+        for (code, catalog) in &catalogs[1..] {
+            let extra: Vec<&str> = catalog
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .filter(|key| !english.iter().any(|(entry, _)| entry == key))
+                .collect();
+            assert!(
+                extra.is_empty(),
+                "locale `{code}` has keys missing from English: {extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn arabic_catalog_is_translated_into_arabic_script() {
+        let catalogs = locale_catalogs();
+        let english = &catalogs[0].1;
+        let Some((_, arabic)) = catalogs.iter().find(|(code, _)| *code == "ar") else {
+            panic!("Arabic locale catalog is missing");
+        };
+        for (key, value) in arabic {
+            // Language names are written in their own scripts.
+            if matches!(key.as_str(), "languages.en" | "languages.fr") {
+                continue;
+            }
+            assert!(
+                contains_arabic(value),
+                "Arabic value for `{key}` has no Arabic script: {value:?}"
+            );
+            // Language names are autonyms and stay the same in every locale.
+            if key == "languages.ar" {
+                continue;
+            }
+            let english_value = english
+                .iter()
+                .find(|(entry, _)| entry == key)
+                .map(|(_, value)| value);
+            assert_ne!(
+                english_value.map(String::as_str),
+                Some(value.as_str()),
+                "Arabic value for `{key}` is identical to English"
+            );
+        }
+    }
+
+    #[test]
+    fn every_key_resolves_in_every_supported_language() {
+        for (code, catalog) in locale_catalogs() {
+            for (key, expected) in catalog {
+                let actual = t!(key.as_str(), locale = code).to_string();
+                assert_eq!(actual, expected, "key `{key}` in locale `{code}`");
+            }
+        }
+    }
+
+    #[test]
+    fn arabic_uses_right_to_left_layout_and_others_left_to_right() {
+        assert!(LayoutDirection::from_locale("ar").is_rtl());
+        assert!(!LayoutDirection::from_locale("en").is_rtl());
+        assert!(!LayoutDirection::from_locale("fr").is_rtl());
+        for code in SUPPORTED_LANGUAGES {
+            let direction = LayoutDirection::from_locale(code);
+            assert_eq!(direction.is_rtl(), code == "ar");
+        }
+    }
 }

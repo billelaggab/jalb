@@ -33,6 +33,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - Brand theme tokens for light and dark themes in `src/ui/theme.rs`
 - Translations for English, Arabic and French (`locales/`) with RTL layout
   support and LTR isolation for URLs and paths
+- Offline tests for translation key and placeholder parity, Arabic script
+  coverage, lookup of every key in every language and RTL/LTR direction
 - `gpui-base`, `gpui-kit-assets` and `gpui_platform` dependencies for RTL
   layout, icons and window bootstrap
 

@@ -18,7 +18,23 @@ The normal test suite runs offline. It covers URL parsing, task transitions,
 manager behaviour with a fake engine, engine output parsing, the HTTP engine
 against a local server, SQLite persistence and recovery, settings, tool
 location, theme tokens and UI formatting helpers (bytes, ETA, filters, stage
-keys). GPUI views are verified by `cargo check`/`clippy` and by manual runs.
+keys), translation catalogues (matching keys and placeholders across English,
+Arabic and French, Arabic script coverage, and lookup of every key in every
+language) and layout direction mapping (Arabic right-to-left; English and
+French left-to-right). GPUI views are verified by `cargo check`/`clippy` and by
+manual runs.
+
+## Arabic and RTL check
+
+Before a release, run the app manually on Windows, macOS and Linux in Arabic
+and confirm:
+
+- The sidebar is on the right and cards mirror their controls.
+- Arabic text in the input field, labels and error messages renders connected
+  and right-aligned, and pasting Arabic text works.
+- URLs, file paths and progress details stay left-to-right inside Arabic text.
+- Switching between Arabic, English and French updates placeholders and layout
+  direction without restarting.
 
 ## Key scenarios
 
