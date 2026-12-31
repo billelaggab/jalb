@@ -46,3 +46,6 @@ and this project follows [Semantic Versioning](https://semver.org/).
   Lucide icon referenced by the UI resolves at runtime
 - Force `yt-dlp` to write UTF-8 output so titles and paths containing
   non-ASCII characters are reported correctly on Windows
+- Re-read the machine and user `Path` values from the Windows registry when
+  looking up `yt-dlp`, `ffmpeg` and `gallery-dl`, so tools added after the
+  terminal or app started are still detected

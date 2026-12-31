@@ -36,7 +36,10 @@ Open the settings button in the top bar to change:
 - **Concurrent downloads:** from 1 to 16 at the same time.
 - **Speed limit:** in KiB/s, or empty for no limit.
 - **External tools:** shows whether `yt-dlp`, `ffmpeg` and `gallery-dl` were
-  found.
+  found on `PATH` or in the local tools folder. On Windows the machine and
+  user `Path` entries from the registry are used as well, so a new terminal
+  is not required after adding a folder to `PATH`.
+  Tools can also be placed in `%LOCALAPPDATA%\jalb\Jalb\tools`.
 
 ## Legal use
 Download only content you own or have permission to download.
