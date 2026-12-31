@@ -16,6 +16,7 @@ action:
   remove: إزالة من القائمة
   paste_link: الصق رابطًا
   close: إغلاق
+  browse_folder: استعراض المجلد
   apply_folder: حفظ المجلد
   increase: زيادة
   decrease: إنقاص
@@ -74,6 +75,7 @@ settings:
   download_dir: مجلد التنزيلات
   download_dir_placeholder: مجلد التنزيلات في النظام
   download_dir_hint: اتركه فارغًا لاستخدام مجلد التنزيلات في النظام.
+  download_dir_prompt: اختر مجلد التنزيلات
   concurrent: التنزيلات المتزامنة
   speed_limit: حد السرعة (KiB/ث)
   speed_unlimited: بلا حد

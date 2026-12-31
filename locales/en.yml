@@ -16,6 +16,7 @@ action:
   remove: Remove from list
   paste_link: Paste a link
   close: Close
+  browse_folder: Browse folder
   apply_folder: Apply folder
   increase: Increase
   decrease: Decrease
@@ -74,6 +75,7 @@ settings:
   download_dir: Downloads folder
   download_dir_placeholder: System Downloads folder
   download_dir_hint: Leave empty to use the system Downloads folder.
+  download_dir_prompt: Choose downloads folder
   concurrent: Concurrent downloads
   speed_limit: Speed limit (KiB/s)
   speed_unlimited: Unlimited

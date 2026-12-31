@@ -16,6 +16,7 @@ action:
   remove: Retirer de la liste
   paste_link: Collez un lien
   close: Fermer
+  browse_folder: Parcourir
   apply_folder: Enregistrer le dossier
   increase: Augmenter
   decrease: Diminuer
@@ -74,6 +75,7 @@ settings:
   download_dir: Dossier de téléchargement
   download_dir_placeholder: Dossier Téléchargements du système
   download_dir_hint: Laissez vide pour utiliser le dossier Téléchargements du système.
+  download_dir_prompt: Choisir le dossier de téléchargement
   concurrent: Téléchargements simultanés
   speed_limit: Limite de vitesse (KiB/s)
   speed_unlimited: Illimitée

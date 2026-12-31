@@ -5,8 +5,9 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Task as GpuiTask, Window, WindowAppearance, div, px,
+    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, Styled, Subscription, Task as GpuiTask, Window,
+    WindowAppearance, div, px,
 };
 use gpui_base::{LayoutDirection, LogicalStyledExt};
 use gpui_component::button::{Button, ButtonVariants};
@@ -433,6 +434,32 @@ impl MainWindow {
                 settings.download_dir = value;
             });
         }
+    }
+
+    fn browse_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = t!("settings.download_dir_prompt").to_string();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let value = path.to_string_lossy().into_owned();
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.folder_input.update(cx, |state, cx| {
+                    state.set_value(value, window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn adjust_concurrent(&mut self, delta: i32, cx: &mut Context<Self>) {
@@ -1178,6 +1205,15 @@ impl MainWindow {
                                 .aria_label(t!("settings.download_dir").to_string())
                                 .cleanable(true),
                         ),
+                    )
+                    .child(
+                        Button::new("browse-folder")
+                            .outline()
+                            .icon(IconName::FolderOpen)
+                            .label(t!("action.browse_folder").to_string())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.browse_folder(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("apply-folder")

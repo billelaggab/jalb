@@ -30,7 +30,9 @@ Open the settings button in the top bar to change:
 - **Language:** English, العربية or Français. Arabic switches the layout to
   right-to-left.
 - **Theme:** System, Light or Dark.
-- **Downloads folder:** leave empty to use the system Downloads folder.
+- **Downloads folder:** use **Browse folder** to pick a folder with the
+  system dialog, then press **Apply folder** to save it. Leave the field empty
+  to use the system Downloads folder.
 - **Concurrent downloads:** from 1 to 16 at the same time.
 - **Speed limit:** in KiB/s, or empty for no limit.
 - **External tools:** shows whether `yt-dlp`, `ffmpeg` and `gallery-dl` were
