@@ -70,7 +70,7 @@ fn run() -> Result<()> {
     let ui_settings = settings.clone();
 
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(gpui_kit_assets::AllAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             LayoutDirection::from_locale(&ui_settings.language).set_global(cx);

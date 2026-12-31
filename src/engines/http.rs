@@ -905,34 +905,41 @@ mod tests {
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
-        listener.set_nonblocking(true).expect("nonblocking");
         let handle = std::thread::spawn(move || {
-            // Serve every request until the client stays quiet; resume flows
-            // open a second connection after dropping the first response.
+            // Serve the first request, then keep serving while the client is
+            // active; resume flows open a second connection after dropping
+            // the first response.
+            let serve = |stream: &mut std::net::TcpStream| {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let bytes = handler(&head);
+                let _ = stream.write_all(&bytes);
+                let _ = stream.flush();
+            };
+
+            let (mut first, _) = listener.accept().expect("accept");
+            serve(&mut first);
+            listener.set_nonblocking(true).expect("nonblocking");
             let mut idle_since = std::time::Instant::now();
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         idle_since = std::time::Instant::now();
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buf = Vec::new();
-                        let mut tmp = [0u8; 1024];
-                        loop {
-                            match stream.read(&mut tmp) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&tmp[..n]);
-                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        let head = String::from_utf8_lossy(&buf).to_string();
-                        let bytes = handler(&head);
-                        let _ = stream.write_all(&bytes);
-                        let _ = stream.flush();
+                        serve(&mut stream);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         if idle_since.elapsed() >= Duration::from_millis(300) {

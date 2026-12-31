@@ -38,3 +38,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
   `Event::SettingsChanged` and `Command::UpdateSettings`; `Event::Failed`
   carries only the error code and details, and `Command::Remove` keeps the
   downloaded file
+
+### Fixed
+- Register the full icon catalog (`gpui_kit_assets::AllAssets`) so every
+  Lucide icon referenced by the UI resolves at runtime
