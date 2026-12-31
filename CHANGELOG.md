@@ -44,3 +44,5 @@ and this project follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 - Register the full icon catalog (`gpui_kit_assets::AllAssets`) so every
   Lucide icon referenced by the UI resolves at runtime
+- Force `yt-dlp` to write UTF-8 output so titles and paths containing
+  non-ASCII characters are reported correctly on Windows

@@ -198,6 +198,8 @@ pub fn build_args(
     speed_limit_kbps: u32,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
+        "--encoding".into(),
+        "utf-8".into(),
         "--newline".into(),
         "--no-color".into(),
         "--no-simulate".into(),
@@ -251,6 +253,8 @@ pub fn build_args(
 pub fn build_probe_args(url: &str) -> Vec<String> {
     vec![
         "-J".into(),
+        "--encoding".into(),
+        "utf-8".into(),
         "--no-warnings".into(),
         "--no-playlist".into(),
         "--".into(),
@@ -636,6 +640,10 @@ mod tests {
         );
         assert!(args.iter().any(|a| a.starts_with("before_dl:JALB:T|")));
         assert!(args.iter().any(|a| a.starts_with("after_move:JALB:F|")));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--encoding" && w[1] == "utf-8")
+        );
     }
 
     #[test]
@@ -794,6 +802,8 @@ mod tests {
             args,
             vec![
                 "-J",
+                "--encoding",
+                "utf-8",
                 "--no-warnings",
                 "--no-playlist",
                 "--",
