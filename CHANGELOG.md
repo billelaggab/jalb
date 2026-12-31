@@ -29,6 +29,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
   deleted, direct cancel for queued tasks
 - **Browse folder** button in settings that opens the system folder picker to
   fill the downloads folder field before applying it
+- **Play video** and **Open folder** buttons on completed download cards
 - Brand theme tokens for light and dark themes in `src/ui/theme.rs`
 - Translations for English, Arabic and French (`locales/`) with RTL layout
   support and LTR isolation for URLs and paths

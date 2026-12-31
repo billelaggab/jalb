@@ -792,6 +792,13 @@ impl MainWindow {
         let cancel_label = t!("action.cancel").to_string();
         let retry_label = t!("action.retry").to_string();
         let remove_label = t!("action.remove").to_string();
+        let open_label = t!("action.open_file").to_string();
+        let folder_label = t!("action.open_folder").to_string();
+        let completed_path = if status == Status::Completed {
+            task.output_path.clone()
+        } else {
+            None
+        };
 
         h_flex()
             .flex_row_dir(cx)
@@ -841,6 +848,24 @@ impl MainWindow {
                     )
                 },
             )
+            .when_some(completed_path, |this, path| {
+                let play_path = path.clone();
+                let folder_path = path;
+                this.child(Self::icon_action(
+                    format!("open-file-{id}"),
+                    IconName::Play,
+                    open_label.clone(),
+                    cx,
+                    move |_this, cx| cx.open_with_system(&play_path),
+                ))
+                .child(Self::icon_action(
+                    format!("open-folder-{id}"),
+                    IconName::FolderOpen,
+                    folder_label.clone(),
+                    cx,
+                    move |_this, cx| cx.reveal_path(&folder_path),
+                ))
+            })
             .when(status == Status::Failed, |this| {
                 this.child(Self::icon_action(
                     format!("retry-{id}"),

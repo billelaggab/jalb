@@ -1177,8 +1177,18 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
+        let part = with_suffix(&dir.join("slow.bin"), ".part");
+        let watched_part = part.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            // Wait for the first chunk to hit disk so the test exercises
+            // keeping an existing partial file rather than an early cancel.
+            for _ in 0..200 {
+                if watched_part.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
             trigger.cancel();
         });
         let err = engine
@@ -1186,7 +1196,6 @@ mod tests {
             .await
             .expect_err("should cancel");
         assert_eq!(err.code, ErrorCode::Cancelled);
-        let part = with_suffix(&dir.join("slow.bin"), ".part");
         assert!(part.exists(), "partial file should be kept");
         engine.cleanup_partials(&task).await;
         assert!(!part.exists(), "cleanup should remove the partial file");

@@ -14,6 +14,8 @@ action:
   cancel: Cancel
   retry: Try again
   remove: Remove from list
+  open_file: Play video
+  open_folder: Open folder
   paste_link: Paste a link
   close: Close
   browse_folder: Browse folder

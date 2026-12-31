@@ -25,6 +25,8 @@ The sidebar filters the list: **All**, **Active**, **Completed** and
 | Resume | Continues if the site supports it, otherwise restarts |
 | Cancel | Stops and deletes partial files; running or paused tasks ask for confirmation first, queued tasks are cancelled directly |
 | Try again | Tries a failed download again |
+| Play video | Opens a completed file with the system default player |
+| Open folder | Opens the folder containing the completed file in the system file manager |
 | Remove from list | Removes a finished task from history; the file stays on disk |
 
 ## Settings

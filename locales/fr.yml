@@ -14,6 +14,8 @@ action:
   cancel: Annuler
   retry: Réessayer
   remove: Retirer de la liste
+  open_file: Lire la vidéo
+  open_folder: Ouvrir le dossier
   paste_link: Collez un lien
   close: Fermer
   browse_folder: Parcourir
