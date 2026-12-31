@@ -14,6 +14,12 @@ cargo test                  # normal tests
 cargo test -- --ignored     # live tests
 ```
 
+The normal test suite runs offline. It covers URL parsing, task transitions,
+manager behaviour with a fake engine, engine output parsing, the HTTP engine
+against a local server, SQLite persistence and recovery, settings, tool
+location, theme tokens and UI formatting helpers (bytes, ETA, filters, stage
+keys). GPUI views are verified by `cargo check`/`clippy` and by manual runs.
+
 ## Key scenarios
 
 - Server ignores `Range` and returns `200`

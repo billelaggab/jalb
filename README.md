@@ -3,19 +3,31 @@
 A desktop downloader for videos, images and files, built with **Rust** and
 **GPUI**. *Jalb* is Arabic for "fetching".
 
-> **Status:** in planning. The features below are goals and are not yet
-> implemented.
+> **Status:** early development. The download manager, engines, storage and main
+> window are implemented; see [CHANGELOG.md](CHANGELOG.md) for what changed.
 
-## Planned Features
+## Features
 
-- Download video and audio from sites supported by `yt-dlp`
+Implemented:
+
+- Download video and audio pages with `yt-dlp`
 - Download image galleries with `gallery-dl`
-- Download direct files over HTTP, with resume support
-- Preview title, thumbnail and available qualities
-- Download queue with pause, resume, cancel and retry
-- Audio-only mode, subtitles and playlists
-- Persistent, searchable download history
-- Interface in English (default), Arabic and French
+- Download direct files over HTTP, with resume support (`Range`/`If-Range`)
+- Download queue with a configurable concurrency limit
+- Pause, resume, cancel, retry and remove from history
+- Persistent download history in SQLite, restored on startup
+- Settings for language, theme (light, dark, system), destination folder,
+  concurrency and speed limit, plus a check for external tools
+- Interface in English (default), Arabic and French, with RTL layout for
+  Arabic
+
+Planned:
+
+- URL preview with title, thumbnail and available qualities
+- Audio-only mode, subtitles and playlists in the UI
+- Searchable download history
+- Parallel segmented HTTP downloading
+- In-app tool download and update with SHA-256 verification
 
 ## Requirements
 
@@ -28,10 +40,8 @@ See [Development Setup](docs/SETUP.md) for platform-specific instructions.
 
 ## Getting Started
 
-These commands will work once the initial code is in the repository.
-
 ```bash
-git clone <repository-url>
+git clone https://github.com/billelaggab/jalb.git
 cd jalb
 cargo run --release
 ```
@@ -40,23 +50,24 @@ cargo run --release
 
 ```
 jalb/
-├── README.md
-├── AGENTS.md
-├── CHANGELOG.md
-├── CONTRIBUTING.md
-├── SECURITY.md
-├── LICENSE
-├── Cargo.toml
-├── assets/        # Logo and fonts
-├── locales/       # en, ar, fr translations
-├── docs/          # Documentation
-└── src/
-    ├── main.rs
-    ├── ui/        # GPUI views
-    ├── core/      # Download manager, tasks, events
-    ├── engines/   # yt-dlp, HTTP, gallery-dl, ffmpeg
-    ├── storage/   # Database and settings
-    └── tools/     # External tool management
+|-- README.md
+|-- AGENTS.md
+|-- CHANGELOG.md
+|-- CONTRIBUTING.md
+|-- SECURITY.md
+|-- LICENSE
+|-- Cargo.toml
+|-- assets/        # Logo and fonts
+|-- locales/       # en, ar, fr translations
+|-- docs/          # Documentation
+|-- src/
+    |-- main.rs    # Bootstrap: paths, Tokio runtime, GPUI window
+    |-- lib.rs     # Library crate shared with tests
+    |-- ui/        # Main window and theme tokens (GPUI only)
+    |-- core/      # Download manager, tasks, events
+    |-- engines/   # yt-dlp, HTTP, gallery-dl, ffmpeg, process helpers
+    |-- storage/   # Database and settings
+    |-- tools/     # External tool detection
 ```
 
 ## Documentation

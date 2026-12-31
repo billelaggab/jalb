@@ -30,7 +30,7 @@ determines its type and downloads it with the appropriate engine.
 
 | Purpose | Tool |
 |---|---|
-| UI | `gpui`, `gpui-component` |
+| UI | `gpui`, `gpui-component`, `gpui-base` (RTL layout), `gpui-kit-assets`, `gpui_platform` |
 | Async runtime | `tokio` |
 | HTTP | `reqwest` |
 | JSON | `serde`, `serde_json` |
@@ -40,8 +40,7 @@ determines its type and downloads it with the appropriate engine.
 | Subprocess management | `process-wrap` |
 | System paths | `directories` |
 | File names | `sanitize-filename` |
-| File type detection | `infer` |
-| Errors and logging | `anyhow`, `thiserror`, `tracing` |
+| Errors and logging | `anyhow`, `thiserror`, `tracing`, `tracing-subscriber` |
 
 External tools: `yt-dlp` (video and audio), `ffmpeg` and `ffprobe` (media
 processing), `deno` (full YouTube support), `gallery-dl` (image galleries).
@@ -65,12 +64,13 @@ The UI never downloads anything itself.
 
 ```
 src/
-├── main.rs
-├── ui/        # main_window, add_dialog, download_list, settings
-├── core/      # manager, task, events
-├── engines/   # mod, ytdlp, http, gallery, ffmpeg
+├── main.rs    # bootstrap: paths, Tokio runtime, GPUI window
+├── lib.rs     # library crate shared with tests
+├── ui/        # main_window, theme
+├── core/      # manager, state, events
+├── engines/   # mod, process, ytdlp, http, gallery, ffmpeg
 ├── storage/   # db, config
-└── tools/     # installer
+└── tools/     # tool detection
 ```
 
 ## 5. Internal Design
@@ -104,34 +104,34 @@ Visual rules are in [Brand Identity](BRAND.md).
 ## 7. Implementation Phases
 
 ### Phase 0: Setup and validation
-- [ ] Create the project and open a GPUI window
-- [ ] Test Arabic text, input and RTL layout
-- [ ] Set up `rust-i18n` with three languages
-- [ ] Connect Tokio with GPUI
+- [x] Create the project and open a GPUI window
+- [ ] Test Arabic text, input and RTL layout on every target platform
+- [x] Set up `rust-i18n` with three languages
+- [x] Connect Tokio with GPUI
 
 **Done when:** a window runs on all target platforms.
 
 ### Phase 1: Prototype
-- [ ] URL field and download button
-- [ ] Run `yt-dlp` and show its progress
+- [x] URL field and download button
+- [x] Run `yt-dlp` and show its progress
 
 **Done when:** a full video can be downloaded from the UI.
 
 ### Phase 2: Queue
-- [ ] Download manager and task states
-- [ ] Concurrency, pause and cancel
-- [ ] Persist the queue in SQLite
+- [x] Download manager and task states
+- [x] Concurrency, pause and cancel
+- [x] Persist the queue in SQLite
 
 **Done when:** tasks are restored after a restart.
 
 ### Phase 3: Options
 - [ ] URL preview
 - [ ] Quality, audio, subtitles and playlists
-- [ ] Settings page with language selection
+- [x] Settings page with language selection
 
 ### Phase 4: Files and images
-- [ ] HTTP engine with resume
-- [ ] `gallery-dl` integration
+- [x] HTTP engine with resume
+- [x] `gallery-dl` integration
 - [ ] Parallel segmented downloading
 
 ### Phase 5: Release

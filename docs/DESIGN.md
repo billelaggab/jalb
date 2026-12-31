@@ -25,16 +25,22 @@ enum Command {
     Cancel(TaskId),
     Retry(TaskId),
     Remove(TaskId),
+    UpdateSettings(Settings),
 }
 
 enum Event {
+    Snapshot(Vec<Task>),
     Added(Task),
+    Updated(Task),
     StatusChanged(TaskId, Status),
     Progress(TaskId, Progress),
     Failed(TaskId, TaskError),
     Removed(TaskId),
+    SettingsChanged(Settings),
 }
 ```
+
+See [Internal API](INTERNAL_API.md) for the exact semantics.
 
 ## 3. Concurrency
 
@@ -64,13 +70,16 @@ The engine is chosen at run time, so the trait uses `async_trait`.
 ```rust
 #[async_trait]
 trait Engine: Send + Sync {
-    async fn probe(&self, url: &Url) -> Result<MediaInfo>;
+    fn kind(&self) -> EngineKind;
+    fn set_speed_limit(&self, kbps: u32);
+    async fn probe(&self, url: &Url, cancel: &CancellationToken) -> Result<MediaInfo>;
     async fn download(
         &self,
         task: &Task,
-        events: mpsc::Sender<Event>,
+        events: mpsc::UnboundedSender<EngineEvent>,
         cancel: CancellationToken,
     ) -> Result<PathBuf>;
+    async fn cleanup_partials(&self, task: &Task);
 }
 ```
 
@@ -126,6 +135,14 @@ engines, and finally packaging.
 
 ## 11. Localization
 
-UI strings live in `locales/`. English is the default and fallback; Arabic and
-French are selected in settings. The core sends error codes and data, and the UI
-translates them. Arabic also requires a right-to-left layout.
+UI strings live in `locales/` (`en.yml`, `ar.yml`, `fr.yml`). English is the
+default and fallback; Arabic and French are selected in settings. The core sends
+error codes and data, and the UI translates them. Arabic also requires a
+right-to-left layout: the language sets the global `LayoutDirection`, and layout
+helpers mirror through `gpui-base` while icons, URLs, paths and code stay LTR.
+
+The UI uses the brand theme tokens from `src/ui/theme.rs`; views never hard-code
+colours. Status is always shown with an icon and a translated label next to its
+colour, and icon-only buttons carry a tooltip and an accessibility label.
+Settings changes are applied only after the manager echoes `SettingsChanged`.
+See [Internal API](INTERNAL_API.md) for the command and event contract.

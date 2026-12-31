@@ -1,0 +1,1294 @@
+//! Download manager: the single owner of task state and the database.
+//!
+//! The manager runs on a Tokio task, receives [`Command`]s from the UI,
+//! dispatches engines, validates state transitions, persists changes and
+//! forwards [`Event`]s back to the UI. It never depends on GPUI.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+use crate::core::events::{
+    Command, CommandReceiver, CommandSender, Event, EventReceiver, EventSender,
+};
+use crate::core::state::{ErrorCode, Progress, Status, Task, TaskError, TaskId, parse_http_url};
+use crate::engines::{Engine, EngineEvent, EngineRegistry, select_engine};
+use crate::storage::{Database, Settings};
+
+/// Minimum time between progress events sent to the UI for one task.
+const UI_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+/// Minimum time between progress writes to the database for one task.
+const DB_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Channels used to talk to a running manager.
+pub struct ManagerHandle {
+    /// UI → manager commands.
+    pub commands: CommandSender,
+    /// Manager → UI events.
+    pub events: EventReceiver,
+}
+
+/// Starts the download manager on the current Tokio runtime.
+///
+/// When `auto_start` is true, queued tasks are dispatched immediately after
+/// startup recovery.
+pub fn spawn_manager(
+    db: Database,
+    settings: Settings,
+    config_path: Option<PathBuf>,
+    engines: Arc<EngineRegistry>,
+    auto_start: bool,
+) -> ManagerHandle {
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (worker_tx, worker_rx) = mpsc::unbounded_channel();
+
+    let manager = Manager {
+        db,
+        settings: settings.normalized(),
+        config_path,
+        engines,
+        tasks: HashMap::new(),
+        running: HashMap::new(),
+        events: event_tx,
+        worker_tx,
+        worker_rx,
+        progress_emit: HashMap::new(),
+        progress_persist: HashMap::new(),
+    };
+
+    tokio::spawn(async move {
+        manager.run(command_rx, auto_start).await;
+    });
+
+    ManagerHandle {
+        commands: command_tx,
+        events: event_rx,
+    }
+}
+
+enum WorkerMsg {
+    Event(TaskId, EngineEvent),
+    Finished(TaskId, Result<PathBuf, TaskError>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopKind {
+    Pause,
+    Cancel,
+}
+
+struct Running {
+    cancel: CancellationToken,
+    stopping: Option<StopKind>,
+}
+
+struct Manager {
+    db: Database,
+    settings: Settings,
+    config_path: Option<PathBuf>,
+    engines: Arc<EngineRegistry>,
+    tasks: HashMap<TaskId, Task>,
+    running: HashMap<TaskId, Running>,
+    events: EventSender,
+    worker_tx: mpsc::UnboundedSender<WorkerMsg>,
+    worker_rx: mpsc::UnboundedReceiver<WorkerMsg>,
+    progress_emit: HashMap<TaskId, Instant>,
+    progress_persist: HashMap<TaskId, Instant>,
+}
+
+impl Manager {
+    async fn run(mut self, mut commands: CommandReceiver, auto_start: bool) {
+        self.initialize();
+        if auto_start {
+            self.dispatch_queued();
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => match command {
+                    Some(command) => self.handle_command(command).await,
+                    None => break,
+                },
+                message = self.worker_rx.recv() => {
+                    if let Some(message) = message {
+                        self.handle_worker_msg(message).await;
+                    }
+                }
+            }
+        }
+
+        // The UI side is gone: stop every running engine.
+        let running: Vec<Running> = self.running.drain().map(|(_, run)| run).collect();
+        for run in running {
+            run.cancel.cancel();
+        }
+    }
+
+    fn initialize(&mut self) {
+        if let Err(err) = self.db.recover_interrupted() {
+            warn!("could not recover interrupted tasks: {err}");
+        }
+        match self.db.load_tasks() {
+            Ok(tasks) => {
+                self.tasks = tasks.into_iter().map(|task| (task.id, task)).collect();
+            }
+            Err(err) => warn!("could not load tasks: {err}"),
+        }
+        let mut snapshot: Vec<Task> = self.tasks.values().cloned().collect();
+        snapshot.sort_by_key(|task| (task.created_at, task.id));
+        self.emit(Event::Snapshot(snapshot));
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// Applies a state transition if the state machine allows it.
+    fn transition(&mut self, id: TaskId, next: Status) -> bool {
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return false;
+        };
+        if !task.status.can_transition_to(next) {
+            debug!(
+                task = id,
+                from = ?task.status,
+                to = ?next,
+                "ignored invalid state transition"
+            );
+            return false;
+        }
+        task.status = next;
+        if let Err(err) = self.db.update_status(id, next) {
+            warn!(task = id, "could not save status: {err}");
+        }
+        self.emit(Event::StatusChanged(id, next));
+        true
+    }
+
+    fn save_and_update(&mut self, id: TaskId) {
+        let Some(task) = self.tasks.get(&id).cloned() else {
+            return;
+        };
+        if let Err(err) = self.db.save_task(&task) {
+            warn!(task = id, "could not save task: {err}");
+        }
+        self.emit(Event::Updated(task));
+    }
+
+    async fn handle_command(&mut self, command: Command) {
+        match command {
+            Command::Add { url, options } => self.handle_add(url, options),
+            Command::Pause(id) => self.handle_pause(id),
+            Command::Resume(id) => self.handle_resume(id),
+            Command::Cancel(id) => self.handle_cancel(id).await,
+            Command::Retry(id) => self.handle_retry(id),
+            Command::Remove(id) => self.handle_remove(id),
+            Command::UpdateSettings(settings) => self.handle_update_settings(settings),
+        }
+    }
+
+    fn handle_add(&mut self, url: String, options: crate::core::state::Options) {
+        let trimmed = url.trim().to_string();
+        if let Err(err) = parse_http_url(&trimmed) {
+            warn!("ignored invalid URL: {err}");
+            return;
+        }
+        let engine = select_engine(&trimmed, &options);
+        let task = Task::new_queued(trimmed, engine, options);
+        let id = match self.db.insert_task(&task) {
+            Ok(id) => id,
+            Err(err) => {
+                warn!("could not create task: {err}");
+                return;
+            }
+        };
+        let mut task = task;
+        task.id = id;
+        self.tasks.insert(id, task.clone());
+        self.emit(Event::Added(task));
+        self.dispatch_queued();
+    }
+
+    fn handle_pause(&mut self, id: TaskId) {
+        let Some(status) = self.tasks.get(&id).map(|task| task.status) else {
+            warn!(task = id, "ignored Pause for unknown task");
+            return;
+        };
+        match status {
+            Status::Queued => {
+                self.transition(id, Status::Paused);
+            }
+            status if status.is_active() => {
+                if let Some(run) = self.running.get_mut(&id) {
+                    if run.stopping != Some(StopKind::Cancel) {
+                        run.stopping = Some(StopKind::Pause);
+                    }
+                    run.cancel.cancel();
+                }
+                self.transition(id, Status::Paused);
+            }
+            _ => warn!(task = id, ?status, "ignored Pause"),
+        }
+    }
+
+    fn handle_resume(&mut self, id: TaskId) {
+        let Some(status) = self.tasks.get(&id).map(|task| task.status) else {
+            warn!(task = id, "ignored Resume for unknown task");
+            return;
+        };
+        if status != Status::Paused {
+            warn!(task = id, ?status, "ignored Resume");
+            return;
+        }
+        if self.transition(id, Status::Queued) {
+            self.dispatch_queued();
+        }
+    }
+
+    async fn handle_cancel(&mut self, id: TaskId) {
+        let Some(status) = self.tasks.get(&id).map(|task| task.status) else {
+            warn!(task = id, "ignored Cancel for unknown task");
+            return;
+        };
+        match status {
+            status if status.is_active() => {
+                if let Some(run) = self.running.get_mut(&id) {
+                    run.stopping = Some(StopKind::Cancel);
+                    run.cancel.cancel();
+                }
+                self.transition(id, Status::Cancelled);
+                // Cleanup and progress reset happen once the worker reports
+                // that its process has exited.
+            }
+            Status::Queued | Status::Paused => {
+                if self.transition(id, Status::Cancelled) {
+                    self.reset_cancelled(id).await;
+                }
+            }
+            _ => warn!(task = id, ?status, "ignored Cancel"),
+        }
+    }
+
+    /// Removes partial files of a task that is no longer running and resets
+    /// its progress.
+    async fn reset_cancelled(&mut self, id: TaskId) {
+        let Some(task) = self.tasks.get(&id).cloned() else {
+            return;
+        };
+        let engine = self.engines.get(task.engine);
+        engine.cleanup_partials(&task).await;
+        if let Some(task) = self.tasks.get_mut(&id) {
+            task.progress = Progress::default();
+            task.error = None;
+        }
+        self.progress_emit.remove(&id);
+        self.progress_persist.remove(&id);
+        self.save_and_update(id);
+    }
+
+    fn handle_retry(&mut self, id: TaskId) {
+        let Some(task) = self.tasks.get(&id) else {
+            warn!(task = id, "ignored Retry for unknown task");
+            return;
+        };
+        if task.status != Status::Failed {
+            warn!(task = id, status = ?task.status, "ignored Retry");
+            return;
+        }
+        {
+            let Some(task) = self.tasks.get_mut(&id) else {
+                return;
+            };
+            task.progress = Progress::default();
+            task.error = None;
+        }
+        if self.transition(id, Status::Queued) {
+            self.save_and_update(id);
+            self.dispatch_queued();
+        }
+    }
+
+    fn handle_remove(&mut self, id: TaskId) {
+        let Some(status) = self.tasks.get(&id).map(|task| task.status) else {
+            warn!(task = id, "ignored Remove for unknown task");
+            return;
+        };
+        if self.running.contains_key(&id) {
+            warn!(
+                task = id,
+                "ignored Remove while the engine is still stopping"
+            );
+            return;
+        }
+        if !status.is_removable() {
+            warn!(task = id, ?status, "ignored Remove for unfinished task");
+            return;
+        }
+        if let Err(err) = self.db.delete_task(id) {
+            warn!(task = id, "could not delete task: {err}");
+            return;
+        }
+        self.tasks.remove(&id);
+        self.progress_emit.remove(&id);
+        self.progress_persist.remove(&id);
+        self.emit(Event::Removed(id));
+    }
+
+    fn handle_update_settings(&mut self, settings: Settings) {
+        let settings = settings.normalized();
+        if let Some(path) = &self.config_path
+            && let Err(err) = settings.save(path)
+        {
+            warn!("could not save settings: {err}");
+        }
+        self.settings = settings.clone();
+        self.engines.set_speed_limit(settings.speed_limit_kbps);
+        self.emit(Event::SettingsChanged(settings));
+        self.dispatch_queued();
+    }
+
+    fn dispatch_queued(&mut self) {
+        let limit = self.settings.max_concurrent.max(1) as usize;
+        loop {
+            if self.running.len() >= limit {
+                break;
+            }
+            let mut queued: Vec<(i64, TaskId)> = self
+                .tasks
+                .values()
+                .filter(|task| task.status == Status::Queued)
+                .map(|task| (task.created_at, task.id))
+                .collect();
+            queued.sort();
+            let Some(id) = queued
+                .into_iter()
+                .map(|(_, id)| id)
+                .find(|id| !self.running.contains_key(id))
+            else {
+                break;
+            };
+            if !self.transition(id, Status::Fetching) {
+                break;
+            }
+            let Some(task) = self.tasks.get(&id) else {
+                break;
+            };
+            let mut job = task.clone();
+            if job.options.output_dir.is_none() {
+                job.options.output_dir = Some(self.settings.resolved_download_dir());
+            }
+            let cancel = CancellationToken::new();
+            self.running.insert(
+                id,
+                Running {
+                    cancel: cancel.clone(),
+                    stopping: None,
+                },
+            );
+            self.progress_emit.remove(&id);
+            self.progress_persist.remove(&id);
+            let engine = self.engines.get(job.engine);
+            let worker_tx = self.worker_tx.clone();
+            tokio::spawn(run_worker(engine, job, cancel, worker_tx));
+        }
+    }
+
+    async fn handle_worker_msg(&mut self, message: WorkerMsg) {
+        match message {
+            WorkerMsg::Event(id, event) => self.handle_engine_event(id, event),
+            WorkerMsg::Finished(id, result) => self.handle_finished(id, result).await,
+        }
+    }
+
+    fn handle_engine_event(&mut self, id: TaskId, event: EngineEvent) {
+        let Some(task) = self.tasks.get(&id) else {
+            return;
+        };
+        let stopping = self
+            .running
+            .get(&id)
+            .map(|run| run.stopping.is_some())
+            .unwrap_or(true);
+        if !task.status.is_active() || stopping {
+            return;
+        }
+
+        match event {
+            EngineEvent::Title(title) => {
+                if let Some(task) = self.tasks.get_mut(&id) {
+                    task.title = Some(title);
+                }
+                self.save_and_update(id);
+            }
+            EngineEvent::Stage(stage) => {
+                self.enter_download_stage(id, &stage);
+                if let Some(task) = self.tasks.get_mut(&id) {
+                    task.progress.stage = Some(stage);
+                }
+                if let Some(task) = self.tasks.get(&id).cloned() {
+                    self.db_progress_throttled(&task, true);
+                    self.emit(Event::Progress(id, task.progress));
+                }
+            }
+            EngineEvent::Progress(progress) => {
+                if let Some(stage) = progress.stage.as_deref() {
+                    self.enter_download_stage(id, stage);
+                }
+                let Some(task) = self.tasks.get_mut(&id) else {
+                    return;
+                };
+                let previous = task.progress.clone();
+                let stage = progress.stage.clone().or_else(|| previous.stage.clone());
+                let total_bytes = progress.total_bytes.or(previous.total_bytes);
+                let items_total = progress.items_total.or(previous.items_total);
+                task.progress = Progress {
+                    done_bytes: progress.done_bytes,
+                    total_bytes,
+                    speed_bps: progress.speed_bps,
+                    eta_secs: progress.eta_secs,
+                    stage,
+                    items_done: progress.items_done.or(previous.items_done),
+                    items_total,
+                };
+                let snapshot = task.clone();
+                self.db_progress_throttled(&snapshot, false);
+                self.emit_progress_throttled(&snapshot, false);
+            }
+        }
+    }
+
+    /// Moves a task from `Fetching` into `Downloading`, and from
+    /// `Downloading` into `Processing` when a post-processing stage starts.
+    fn enter_download_stage(&mut self, id: TaskId, stage: &str) {
+        let Some(status) = self.tasks.get(&id).map(|task| task.status) else {
+            return;
+        };
+        if status == Status::Fetching {
+            self.transition(id, Status::Downloading);
+        }
+        let is_postprocess = !matches!(stage, "download" | "fetching" | "completed");
+        if is_postprocess
+            && self.tasks.get(&id).map(|task| task.status) == Some(Status::Downloading)
+        {
+            self.transition(id, Status::Processing);
+        }
+    }
+
+    fn db_progress_throttled(&mut self, task: &Task, force: bool) {
+        let now = Instant::now();
+        let due = force
+            || self
+                .progress_persist
+                .get(&task.id)
+                .map(|last| now.duration_since(*last) >= DB_PROGRESS_INTERVAL)
+                .unwrap_or(true);
+        if due {
+            self.progress_persist.insert(task.id, now);
+            if let Err(err) = self.db.update_progress(task.id, &task.progress) {
+                warn!(task = task.id, "could not save progress: {err}");
+            }
+        }
+    }
+
+    fn emit_progress_throttled(&mut self, task: &Task, force: bool) {
+        let now = Instant::now();
+        let due = force
+            || self
+                .progress_emit
+                .get(&task.id)
+                .map(|last| now.duration_since(*last) >= UI_PROGRESS_INTERVAL)
+                .unwrap_or(true);
+        if due {
+            self.progress_emit.insert(task.id, now);
+            self.emit(Event::Progress(task.id, task.progress.clone()));
+        }
+    }
+
+    async fn handle_finished(&mut self, id: TaskId, result: Result<PathBuf, TaskError>) {
+        let Some(run) = self.running.remove(&id) else {
+            return;
+        };
+        if !self.tasks.contains_key(&id) {
+            return;
+        }
+
+        match result {
+            Ok(path) => match run.stopping {
+                Some(StopKind::Cancel) => {
+                    // The cancel request wins; the task is already cancelled.
+                }
+                Some(StopKind::Pause) => {
+                    // The download finished just as pause was requested. Keep
+                    // the completed file rather than discarding real work.
+                    self.complete_task(id, path);
+                }
+                None => self.complete_task(id, path),
+            },
+            Err(err) => match run.stopping {
+                Some(StopKind::Cancel) => {
+                    self.reset_cancelled(id).await;
+                }
+                Some(StopKind::Pause) => {
+                    // Status is already Paused; partial files are kept.
+                }
+                None => {
+                    if err.code == ErrorCode::Cancelled {
+                        if self.transition(id, Status::Cancelled) {
+                            self.reset_cancelled(id).await;
+                        }
+                    } else {
+                        self.fail_task(id, err);
+                    }
+                }
+            },
+        }
+        self.dispatch_queued();
+    }
+
+    fn complete_task(&mut self, id: TaskId, path: PathBuf) {
+        let Some(status) = self.tasks.get(&id).map(|task| task.status) else {
+            return;
+        };
+        if status == Status::Fetching {
+            self.transition(id, Status::Downloading);
+        }
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        task.output_path = Some(path);
+        if let Some(total) = task.progress.total_bytes {
+            task.progress.done_bytes = total;
+        }
+        if let Some(total) = task.progress.items_total {
+            task.progress.items_done = Some(total);
+        }
+        task.progress.stage = Some("completed".into());
+        task.progress.speed_bps = None;
+        task.progress.eta_secs = None;
+        task.error = None;
+        let current = task.status;
+        if current == Status::Completed {
+            self.save_and_update(id);
+            return;
+        }
+        // Paused can race with completion; the file is on disk, so finish.
+        if !current.can_transition_to(Status::Completed) && current == Status::Paused {
+            if let Some(task) = self.tasks.get_mut(&id) {
+                task.status = Status::Completed;
+            }
+            if let Err(err) = self.db.update_status(id, Status::Completed) {
+                warn!(task = id, "could not save status: {err}");
+            }
+            self.emit(Event::StatusChanged(id, Status::Completed));
+            self.save_and_update(id);
+            return;
+        }
+        if self.transition(id, Status::Completed) {
+            self.save_and_update(id);
+        }
+    }
+
+    fn fail_task(&mut self, id: TaskId, err: TaskError) {
+        if let Some(task) = self.tasks.get_mut(&id) {
+            task.error = Some(err.clone());
+            task.progress.speed_bps = None;
+            task.progress.eta_secs = None;
+        }
+        if self.transition(id, Status::Failed) {
+            self.save_and_update(id);
+            self.emit(Event::Failed(id, err));
+        }
+    }
+}
+
+/// Runs one engine download and forwards its events and final result to the
+/// manager.
+async fn run_worker(
+    engine: Arc<dyn Engine>,
+    task: Task,
+    cancel: CancellationToken,
+    msg_tx: mpsc::UnboundedSender<WorkerMsg>,
+) {
+    let id = task.id;
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
+    let work = engine.download(&task, ev_tx, cancel);
+    tokio::pin!(work);
+
+    let mut events_open = true;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut work => break result,
+            event = ev_rx.recv(), if events_open => match event {
+                Some(event) => {
+                    let _ = msg_tx.send(WorkerMsg::Event(id, event));
+                }
+                None => events_open = false,
+            }
+        }
+    };
+    while let Ok(event) = ev_rx.try_recv() {
+        let _ = msg_tx.send(WorkerMsg::Event(id, event));
+    }
+    let _ = msg_tx.send(WorkerMsg::Finished(id, result));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::state::{EngineKind, Options};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    enum FakePlan {
+        ImmediateOk(PathBuf),
+        Wait(oneshot::Receiver<Result<PathBuf, TaskError>>),
+    }
+
+    struct FakeEngine {
+        plans: Mutex<VecDeque<FakePlan>>,
+        started: AtomicUsize,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        cleaned: AtomicUsize,
+        last_output_dir: Mutex<Option<PathBuf>>,
+    }
+
+    impl FakeEngine {
+        fn new() -> Self {
+            Self {
+                plans: Mutex::new(VecDeque::new()),
+                started: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                max_active: AtomicUsize::new(0),
+                cleaned: AtomicUsize::new(0),
+                last_output_dir: Mutex::new(None),
+            }
+        }
+
+        fn push(&self, plan: FakePlan) {
+            self.plans.lock().expect("plans").push_back(plan);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Engine for FakeEngine {
+        fn kind(&self) -> EngineKind {
+            EngineKind::Ytdlp
+        }
+
+        async fn probe(
+            &self,
+            _url: &url::Url,
+            _cancel: &CancellationToken,
+        ) -> Result<crate::core::state::MediaInfo, TaskError> {
+            Ok(Default::default())
+        }
+
+        async fn download(
+            &self,
+            task: &Task,
+            events: mpsc::UnboundedSender<EngineEvent>,
+            cancel: CancellationToken,
+        ) -> Result<PathBuf, TaskError> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if let Some(dir) = &task.options.output_dir {
+                *self.last_output_dir.lock().expect("dir") = Some(dir.clone());
+            }
+            let _ = events.send(EngineEvent::Title(format!("Task {}", task.id)));
+            let _ = events.send(EngineEvent::Progress(Progress {
+                done_bytes: 10,
+                total_bytes: Some(100),
+                speed_bps: Some(50.0),
+                eta_secs: Some(2),
+                stage: Some("download".into()),
+                ..Default::default()
+            }));
+
+            let plan = self
+                .plans
+                .lock()
+                .expect("plans")
+                .pop_front()
+                .unwrap_or_else(|| FakePlan::ImmediateOk(PathBuf::from("default.bin")));
+            let result = match plan {
+                FakePlan::ImmediateOk(path) => {
+                    tokio::task::yield_now().await;
+                    Ok(path)
+                }
+                FakePlan::Wait(rx) => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(TaskError::code(ErrorCode::Cancelled)),
+                        result = rx => result.unwrap_or_else(|_| {
+                            Err(TaskError::new(ErrorCode::Unknown, "test channel closed"))
+                        }),
+                    }
+                }
+            };
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+
+        async fn cleanup_partials(&self, task: &Task) {
+            let _ = task;
+            self.cleaned.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn test_settings() -> Settings {
+        Settings {
+            download_dir: String::new(),
+            max_concurrent: 3,
+            speed_limit_kbps: 0,
+            theme: "system".into(),
+            language: "en".into(),
+        }
+    }
+
+    fn temp_path(label: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "jalb-manager-test-{}-{label}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn add_command(engine: Option<EngineKind>, url: &str) -> Command {
+        Command::Add {
+            url: url.into(),
+            options: Options {
+                engine,
+                ..Default::default()
+            },
+        }
+    }
+
+    async fn wait_event<F>(rx: &mut EventReceiver, mut matches: F) -> Event
+    where
+        F: FnMut(&Event) -> bool,
+    {
+        let wait = async {
+            loop {
+                match rx.recv().await {
+                    Some(event) if matches(&event) => return event,
+                    Some(_) => continue,
+                    None => panic!("event channel closed"),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("timed out waiting for event")
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        let wait = async {
+            loop {
+                if condition() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("timed out waiting for condition");
+    }
+
+    fn spawn(
+        fake: &Arc<FakeEngine>,
+        settings: Settings,
+        config_path: Option<PathBuf>,
+        auto_start: bool,
+    ) -> ManagerHandle {
+        let db = Database::open_in_memory().expect("db");
+        let registry = Arc::new(EngineRegistry::new(
+            fake.clone(),
+            fake.clone(),
+            fake.clone(),
+        ));
+        spawn_manager(db, settings, config_path, registry, auto_start)
+    }
+
+    #[tokio::test]
+    async fn add_dispatches_reports_progress_and_completes() {
+        let fake = Arc::new(FakeEngine::new());
+        let out = temp_path("complete");
+        fake.push(FakePlan::ImmediateOk(out.join("video.mp4")));
+        let mut handle = spawn(&fake, test_settings(), None, true);
+
+        let snapshot = wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+        assert_eq!(snapshot, Event::Snapshot(Vec::new()));
+
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/watch?v=1"))
+            .expect("send add");
+
+        let added = wait_event(&mut handle.events, |ev| matches!(ev, Event::Added(_))).await;
+        let Event::Added(task) = added else {
+            unreachable!()
+        };
+        assert_eq!(task.engine, EngineKind::Ytdlp);
+        assert_eq!(task.status, Status::Queued);
+
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Fetching))
+        })
+        .await;
+        let titled = wait_event(&mut handle.events, |ev| matches!(ev, Event::Updated(_))).await;
+        let Event::Updated(task) = titled else {
+            unreachable!()
+        };
+        let expected_title = format!("Task {}", task.id);
+        assert_eq!(task.title.as_deref(), Some(expected_title.as_str()));
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Downloading))
+        })
+        .await;
+
+        let completed = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Completed))
+        })
+        .await;
+        assert_eq!(completed, Event::StatusChanged(task.id, Status::Completed));
+        let updated = wait_event(
+            &mut handle.events,
+            |ev| matches!(ev, Event::Updated(t) if t.status == Status::Completed),
+        )
+        .await;
+        let Event::Updated(task) = updated else {
+            unreachable!()
+        };
+        assert_eq!(task.output_path, Some(out.join("video.mp4")));
+        assert_eq!(task.progress.done_bytes, 100);
+        assert_eq!(task.progress.stage.as_deref(), Some("completed"));
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+        let dir = fake.last_output_dir.lock().expect("dir").clone();
+        assert!(dir.is_some_and(|d| !d.as_os_str().is_empty()));
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[tokio::test]
+    async fn invalid_url_is_ignored() {
+        let fake = Arc::new(FakeEngine::new());
+        let mut handle = spawn(&fake, test_settings(), None, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+        handle
+            .commands
+            .send(add_command(None, "file:///etc/passwd"))
+            .expect("send");
+        handle
+            .commands
+            .send(Command::Pause(999))
+            .expect("send pause");
+        // A valid command afterwards proves the invalid ones were ignored.
+        fake.push(FakePlan::ImmediateOk(PathBuf::from("ok.bin")));
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/file.zip"))
+            .expect("send");
+        let added = wait_event(&mut handle.events, |ev| matches!(ev, Event::Added(_))).await;
+        let Event::Added(task) = added else {
+            unreachable!()
+        };
+        assert_eq!(task.engine, EngineKind::Http);
+    }
+
+    #[tokio::test]
+    async fn pause_resume_and_cancel_control_worker() {
+        let fake = Arc::new(FakeEngine::new());
+        let (first_tx, first_rx) = oneshot::channel();
+        let (second_tx, second_rx) = oneshot::channel();
+        fake.push(FakePlan::Wait(first_rx));
+        fake.push(FakePlan::Wait(second_rx));
+        let mut handle = spawn(&fake, test_settings(), None, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/v"))
+            .expect("add");
+        let added = wait_event(&mut handle.events, |ev| matches!(ev, Event::Added(_))).await;
+        let Event::Added(task) = added else {
+            unreachable!()
+        };
+        let id = task.id;
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Downloading))
+        })
+        .await;
+
+        handle.commands.send(Command::Pause(id)).expect("pause");
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Paused))
+        })
+        .await;
+        // Release the engine; its cancellation result must not change status.
+        let _ = first_tx.send(Ok(PathBuf::from("late.bin")));
+        wait_until(|| {
+            fake.active.load(Ordering::SeqCst) == 0 && fake.cleaned.load(Ordering::SeqCst) == 0
+        })
+        .await;
+
+        // Pause on an already paused task is ignored; Resume requeues.
+        handle
+            .commands
+            .send(Command::Pause(id))
+            .expect("pause again");
+        handle.commands.send(Command::Resume(id)).expect("resume");
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Queued))
+        })
+        .await;
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Downloading))
+        })
+        .await;
+        assert_eq!(fake.started.load(Ordering::SeqCst), 2);
+
+        handle.commands.send(Command::Cancel(id)).expect("cancel");
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Cancelled))
+        })
+        .await;
+        let _ = second_tx.send(Err(TaskError::new(ErrorCode::Network, "x")));
+        wait_until(|| fake.cleaned.load(Ordering::SeqCst) == 1).await;
+        let updated = wait_event(
+            &mut handle.events,
+            |ev| matches!(ev, Event::Updated(t) if t.id == id && t.status == Status::Cancelled),
+        )
+        .await;
+        let Event::Updated(task) = updated else {
+            unreachable!()
+        };
+        assert_eq!(task.progress.done_bytes, 0);
+        assert!(task.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn paused_task_can_be_cancelled_directly() {
+        let fake = Arc::new(FakeEngine::new());
+        let (tx, rx) = oneshot::channel();
+        fake.push(FakePlan::Wait(rx));
+        let mut handle = spawn(&fake, test_settings(), None, false);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/v"))
+            .expect("add");
+        let Event::Added(task) =
+            wait_event(&mut handle.events, |ev| matches!(ev, Event::Added(_))).await
+        else {
+            unreachable!()
+        };
+        let id = task.id;
+        // auto_start is false, so start manually through pause/resume.
+        handle
+            .commands
+            .send(Command::Resume(id))
+            .expect("resume ignored");
+        handle
+            .commands
+            .send(Command::Pause(id))
+            .expect("pause queued");
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Paused))
+        })
+        .await;
+        handle.commands.send(Command::Cancel(id)).expect("cancel");
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Cancelled))
+        })
+        .await;
+        wait_until(|| fake.cleaned.load(Ordering::SeqCst) == 1).await;
+        let _ = tx.send(Ok(PathBuf::from("unused.bin")));
+    }
+
+    #[tokio::test]
+    async fn concurrency_limit_is_respected() {
+        let fake = Arc::new(FakeEngine::new());
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        fake.push(FakePlan::Wait(rx1));
+        fake.push(FakePlan::Wait(rx2));
+        let settings = Settings {
+            max_concurrent: 1,
+            ..test_settings()
+        };
+        let mut handle = spawn(&fake, settings, None, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/1"))
+            .expect("add 1");
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/2"))
+            .expect("add 2");
+        wait_until(|| fake.active.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.max_active.load(Ordering::SeqCst), 1);
+
+        let _ = tx1.send(Ok(PathBuf::from("one.bin")));
+        wait_until(|| fake.started.load(Ordering::SeqCst) == 2).await;
+        assert!(fake.max_active.load(Ordering::SeqCst) <= 1);
+        let _ = tx2.send(Ok(PathBuf::from("two.bin")));
+        wait_until(|| fake.active.load(Ordering::SeqCst) == 0).await;
+
+        // Increasing the limit lets queued work start right away.
+        let (tx3, rx3) = oneshot::channel();
+        fake.push(FakePlan::Wait(rx3));
+        handle
+            .commands
+            .send(Command::UpdateSettings(Settings {
+                max_concurrent: 4,
+                ..test_settings()
+            }))
+            .expect("settings");
+        let changed = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::SettingsChanged(_))
+        })
+        .await;
+        assert_eq!(
+            changed,
+            Event::SettingsChanged(Settings {
+                max_concurrent: 4,
+                ..test_settings()
+            })
+        );
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/3"))
+            .expect("add 3");
+        wait_until(|| fake.started.load(Ordering::SeqCst) == 3).await;
+        let _ = tx3.send(Ok(PathBuf::from("three.bin")));
+        wait_until(|| fake.active.load(Ordering::SeqCst) == 0).await;
+    }
+
+    #[tokio::test]
+    async fn failure_retry_remove_and_invalid_transitions() {
+        let fake = Arc::new(FakeEngine::new());
+        let (tx, rx) = oneshot::channel();
+        fake.push(FakePlan::Wait(rx));
+        let mut handle = spawn(&fake, test_settings(), None, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/v"))
+            .expect("add");
+        let Event::Added(task) =
+            wait_event(&mut handle.events, |ev| matches!(ev, Event::Added(_))).await
+        else {
+            unreachable!()
+        };
+        let id = task.id;
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Downloading))
+        })
+        .await;
+        let _ = tx.send(Err(TaskError::new(ErrorCode::Network, "dropped")));
+        let failed = wait_event(&mut handle.events, |ev| matches!(ev, Event::Failed(..))).await;
+        let Event::Failed(failed_id, err) = failed else {
+            unreachable!()
+        };
+        assert_eq!(failed_id, id);
+        assert_eq!(err.code, ErrorCode::Network);
+
+        // Remove while Failed is allowed; test Retry first on another failed task.
+        let (tx2, rx2) = oneshot::channel();
+        fake.push(FakePlan::Wait(rx2));
+        handle
+            .commands
+            .send(add_command(None, "https://example.com/w"))
+            .expect("add 2");
+        let Event::Added(task2) = wait_event(
+            &mut handle.events,
+            |ev| matches!(ev, Event::Added(t) if t.id != id),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        wait_event(
+            &mut handle.events,
+            |ev| matches!(ev, Event::StatusChanged(t, Status::Downloading) if *t == task2.id),
+        )
+        .await;
+        let _ = tx2.send(Err(TaskError::new(ErrorCode::Io, "disk full")));
+        wait_event(
+            &mut handle.events,
+            |ev| matches!(ev, Event::Failed(t, _) if *t == task2.id),
+        )
+        .await;
+
+        // Invalid: Retry on a completed/failed? first cancel pause of completed is ignored.
+        fake.push(FakePlan::ImmediateOk(PathBuf::from("retried.bin")));
+        handle
+            .commands
+            .send(Command::Retry(task2.id))
+            .expect("retry");
+        wait_event(
+            &mut handle.events,
+            |ev| matches!(ev, Event::StatusChanged(t, Status::Queued) if *t == task2.id),
+        )
+        .await;
+        wait_event(
+            &mut handle.events,
+            |ev| matches!(ev, Event::StatusChanged(t, Status::Completed) if *t == task2.id),
+        )
+        .await;
+
+        // Invalid commands on a completed task must not emit anything.
+        handle
+            .commands
+            .send(Command::Pause(task2.id))
+            .expect("pause");
+        handle
+            .commands
+            .send(Command::Cancel(task2.id))
+            .expect("cancel");
+        handle
+            .commands
+            .send(Command::Retry(task2.id))
+            .expect("retry again");
+        handle
+            .commands
+            .send(Command::Remove(id))
+            .expect("remove failed");
+        let removed = wait_event(&mut handle.events, |ev| matches!(ev, Event::Removed(_))).await;
+        assert_eq!(removed, Event::Removed(id));
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_interrupted_tasks_and_snapshots() {
+        let dir = temp_path("recover");
+        let db_path = dir.join("jalb.db");
+        {
+            let db = Database::open(&db_path).expect("open");
+            let mut downloading = Task::new_queued(
+                "https://example.com/a".into(),
+                EngineKind::Http,
+                Options::default(),
+            );
+            downloading.status = Status::Downloading;
+            db.insert_task(&downloading).expect("insert");
+            let mut paused = Task::new_queued(
+                "https://example.com/b".into(),
+                EngineKind::Ytdlp,
+                Options::default(),
+            );
+            paused.status = Status::Paused;
+            db.insert_task(&paused).expect("insert");
+        }
+        let db = Database::open(&db_path).expect("reopen");
+        let fake = Arc::new(FakeEngine::new());
+        let registry = Arc::new(EngineRegistry::new(
+            fake.clone(),
+            fake.clone(),
+            fake.clone(),
+        ));
+        let mut handle = spawn_manager(db, test_settings(), None, registry, false);
+        let snapshot = wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+        let Event::Snapshot(tasks) = snapshot else {
+            unreachable!()
+        };
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].status, Status::Paused);
+        assert_eq!(tasks[1].status, Status::Paused);
+        assert_eq!(fake.started.load(Ordering::SeqCst), 0);
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_update_is_saved_and_normalized() {
+        let fake = Arc::new(FakeEngine::new());
+        let dir = temp_path("settings");
+        let config_path = dir.join("config.toml");
+        let mut handle = spawn(&fake, test_settings(), Some(config_path.clone()), true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+        let requested = Settings {
+            download_dir: "  /tmp/jalb-out  ".into(),
+            max_concurrent: 0,
+            speed_limit_kbps: 128,
+            theme: "dark".into(),
+            language: "ar".into(),
+        };
+        handle
+            .commands
+            .send(Command::UpdateSettings(requested))
+            .expect("settings");
+        let changed = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::SettingsChanged(_))
+        })
+        .await;
+        let Event::SettingsChanged(saved) = changed else {
+            unreachable!()
+        };
+        assert_eq!(saved.download_dir, "/tmp/jalb-out");
+        assert_eq!(saved.max_concurrent, 1);
+        assert_eq!(saved.language, "ar");
+        assert_eq!(saved.theme, "dark");
+        assert_eq!(Settings::load(&config_path), saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn database_persists_completed_tasks() {
+        let fake = Arc::new(FakeEngine::new());
+        let dir = temp_path("persist");
+        let db_path = dir.join("jalb.db");
+        let completed_path = dir.join("saved.bin");
+        fake.push(FakePlan::ImmediateOk(completed_path.clone()));
+        let db = Database::open(&db_path).expect("open");
+        let registry = Arc::new(EngineRegistry::new(
+            fake.clone(),
+            fake.clone(),
+            fake.clone(),
+        ));
+        let mut handle = spawn_manager(db, test_settings(), None, registry, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+        handle
+            .commands
+            .send(add_command(
+                Some(EngineKind::Http),
+                "https://example.com/saved.bin",
+            ))
+            .expect("add");
+        wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::StatusChanged(_, Status::Completed))
+        })
+        .await;
+        // Closing the command channel stops the manager and drops its DB handle.
+        drop(handle.commands);
+        let db = Database::open(&db_path).expect("reopen");
+        let tasks = db.load_tasks().expect("load");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, Status::Completed);
+        assert_eq!(
+            tasks[0].output_path.as_deref(),
+            Some(completed_path.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

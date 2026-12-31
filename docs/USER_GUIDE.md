@@ -1,9 +1,17 @@
 # Jalb User Guide
 
 ## Download something
-1. Paste a link into the top field and press **Add**.
-2. Choose the quality and destination folder.
-3. Press **Download**.
+1. Paste a link into the top field and press **Add** (or press Enter).
+2. Jalb picks an engine, adds the task to the list and starts downloading.
+3. Watch progress, speed and time left on the download card.
+
+URLs must be full `http` or `https` addresses. Invalid links show an error
+under the field and the text stays in place so you can fix it.
+
+## Filters
+
+The sidebar filters the list: **All**, **Active**, **Completed** and
+**Failed**. Cancelled downloads appear under **All**.
 
 ## Controls
 
@@ -11,11 +19,22 @@
 |---|---|
 | Pause | Stops and keeps what was downloaded |
 | Resume | Continues if the site supports it, otherwise restarts |
-| Cancel | Stops and deletes partial files |
-| Retry | Tries a failed download again |
+| Cancel | Stops and deletes partial files; running or paused tasks ask for confirmation first, queued tasks are cancelled directly |
+| Try again | Tries a failed download again |
+| Remove from list | Removes a finished task from history; the file stays on disk |
 
-## Change the language
-Open **Settings → Language** and choose English, العربية or Français.
+## Settings
+
+Open the settings button in the top bar to change:
+
+- **Language:** English, العربية or Français. Arabic switches the layout to
+  right-to-left.
+- **Theme:** System, Light or Dark.
+- **Downloads folder:** leave empty to use the system Downloads folder.
+- **Concurrent downloads:** from 1 to 16 at the same time.
+- **Speed limit:** in KiB/s, or empty for no limit.
+- **External tools:** shows whether `yt-dlp`, `ffmpeg` and `gallery-dl` were
+  found.
 
 ## Legal use
 Download only content you own or have permission to download.

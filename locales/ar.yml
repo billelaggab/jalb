@@ -1,0 +1,98 @@
+app:
+  name: جَلْب
+  tagline: الصق، اختر، وانتهى.
+url:
+  placeholder: الصق رابط فيديو أو صورة أو ملف
+sidebar:
+  title: التنزيلات
+action:
+  add: إضافة
+  settings: الإعدادات
+  close_settings: إغلاق الإعدادات
+  pause: إيقاف مؤقت
+  resume: استئناف
+  cancel: إلغاء
+  retry: إعادة المحاولة
+  remove: إزالة من القائمة
+  paste_link: الصق رابطًا
+  close: إغلاق
+  apply_folder: حفظ المجلد
+  increase: زيادة
+  decrease: إنقاص
+  confirm_cancel: إلغاء وحذف
+  keep_download: متابعة التنزيل
+filter:
+  all: الكل
+  active: نشطة
+  completed: مكتملة
+  failed: فاشلة
+status:
+  queued: في الانتظار
+  fetching: جلب المعلومات
+  downloading: جارٍ التنزيل
+  processing: جارٍ المعالجة
+  paused: متوقف مؤقتًا
+  completed: مكتمل
+  failed: فشل
+  cancelled: ملغى
+stage:
+  download: جارٍ التنزيل
+  merge: دمج الصوت والفيديو
+  audio: تحويل الصوت
+  processing: جارٍ المعالجة
+  completed: مكتمل
+card:
+  cancel_confirm: هل تريد إلغاء التنزيل وحذف الملف الجزئي؟
+  progress: "تم %{done} من %{total}"
+  downloaded: "تم تنزيل %{done}"
+  items: "تم %{done} من %{total} عنصرًا"
+  items_done: "%{done} عناصر"
+  speed: "%{speed}/ث"
+  eta: "متبقي %{eta}"
+  saved_to: "حُفظ في %{path}"
+  saved_to_label: حُفظ في
+empty:
+  all:
+    title: لا توجد تنزيلات بعد
+    body: الصق رابطًا في الأعلى لبدء التنزيل.
+  active:
+    title: لا يوجد شيء قيد التنفيذ
+    body: ستظهر التنزيلات الجديدة هنا.
+  completed:
+    title: لا توجد تنزيلات مكتملة
+    body: ستظهر التنزيلات المكتملة هنا.
+  failed:
+    title: لا توجد تنزيلات فاشلة
+    body: ستظهر التنزيلات الفاشلة هنا.
+settings:
+  title: الإعدادات
+  language: اللغة
+  theme: المظهر
+  theme_system: النظام
+  theme_light: فاتح
+  theme_dark: داكن
+  download_dir: مجلد التنزيلات
+  download_dir_placeholder: مجلد التنزيلات في النظام
+  download_dir_hint: اتركه فارغًا لاستخدام مجلد التنزيلات في النظام.
+  concurrent: التنزيلات المتزامنة
+  speed_limit: حد السرعة (KiB/ث)
+  speed_unlimited: بلا حد
+  speed_invalid: أدخل عددًا صحيحًا، أو اتركه فارغًا لبلا حد.
+  tools: الأدوات الخارجية
+  tool_found: متوفر
+  tool_missing: غير متوفر
+languages:
+  en: English
+  ar: العربية
+  fr: Français
+error:
+  invalid_url: يبدو أن الرابط غير صالح. استخدم عنوان http أو https كاملًا.
+  network: قاطعت مشكلة في الشبكة التنزيل. تحقق من اتصالك وحاول مرة أخرى.
+  site_refused: رفض الموقع التنزيل. قد يكون الرابط قد انتهت صلاحيته.
+  unsupported: هذا الرابط غير مدعوم.
+  tool_missing: هناك أداة مطلوبة غير متوفرة. ثبّت yt-dlp أو ffmpeg أو gallery-dl وحاول مرة أخرى.
+  process_failed: فشل التنزيل. حاول مرة أخرى.
+  io: تعذر حفظ الملف. تحقق من المجلد والمساحة المتاحة.
+  database: تعذر تحديث سجل التنزيلات.
+  cancelled: تم إلغاء التنزيل.
+  unknown: حدث خطأ ما. حاول مرة أخرى.

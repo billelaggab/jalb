@@ -1,0 +1,98 @@
+app:
+  name: Jalb
+  tagline: Paste. Pick. Done.
+url:
+  placeholder: Paste a video, image or file link
+sidebar:
+  title: Downloads
+action:
+  add: Add
+  settings: Settings
+  close_settings: Close settings
+  pause: Pause
+  resume: Resume
+  cancel: Cancel
+  retry: Try again
+  remove: Remove from list
+  paste_link: Paste a link
+  close: Close
+  apply_folder: Apply folder
+  increase: Increase
+  decrease: Decrease
+  confirm_cancel: Cancel and delete
+  keep_download: Keep downloading
+filter:
+  all: All
+  active: Active
+  completed: Completed
+  failed: Failed
+status:
+  queued: Queued
+  fetching: Fetching info
+  downloading: Downloading
+  processing: Processing
+  paused: Paused
+  completed: Completed
+  failed: Failed
+  cancelled: Cancelled
+stage:
+  download: Downloading
+  merge: Merging audio and video
+  audio: Converting audio
+  processing: Processing
+  completed: Completed
+card:
+  cancel_confirm: Cancel and delete the partial file?
+  progress: "%{done} of %{total}"
+  downloaded: "%{done} downloaded"
+  items: "%{done} of %{total} items"
+  items_done: "%{done} items"
+  speed: "%{speed}/s"
+  eta: "%{eta} left"
+  saved_to: "Saved to %{path}"
+  saved_to_label: Saved to
+empty:
+  all:
+    title: No downloads yet
+    body: Paste a link above to start downloading.
+  active:
+    title: Nothing in progress
+    body: New downloads will appear here.
+  completed:
+    title: No completed downloads
+    body: Finished downloads will appear here.
+  failed:
+    title: No failed downloads
+    body: Failed downloads will appear here.
+settings:
+  title: Settings
+  language: Language
+  theme: Theme
+  theme_system: System
+  theme_light: Light
+  theme_dark: Dark
+  download_dir: Downloads folder
+  download_dir_placeholder: System Downloads folder
+  download_dir_hint: Leave empty to use the system Downloads folder.
+  concurrent: Concurrent downloads
+  speed_limit: Speed limit (KiB/s)
+  speed_unlimited: Unlimited
+  speed_invalid: Enter a whole number, or leave empty for no limit.
+  tools: External tools
+  tool_found: Found
+  tool_missing: Missing
+languages:
+  en: English
+  ar: العربية
+  fr: Français
+error:
+  invalid_url: That link doesn't look right. Use a full http or https address.
+  network: A network problem interrupted the download. Check your connection and try again.
+  site_refused: The site refused the download. The link may have expired.
+  unsupported: This link isn't supported.
+  tool_missing: A required tool is missing. Install yt-dlp, ffmpeg or gallery-dl and try again.
+  process_failed: The download failed. Try again.
+  io: The file couldn't be saved. Check the folder and free space.
+  database: The download history couldn't be updated.
+  cancelled: The download was cancelled.
+  unknown: Something went wrong. Try again.

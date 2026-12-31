@@ -1,0 +1,98 @@
+app:
+  name: Jalb
+  tagline: Collez. Choisissez. Terminé.
+url:
+  placeholder: Collez un lien de vidéo, d'image ou de fichier
+sidebar:
+  title: Téléchargements
+action:
+  add: Ajouter
+  settings: Paramètres
+  close_settings: Fermer les paramètres
+  pause: Pause
+  resume: Reprendre
+  cancel: Annuler
+  retry: Réessayer
+  remove: Retirer de la liste
+  paste_link: Collez un lien
+  close: Fermer
+  apply_folder: Enregistrer le dossier
+  increase: Augmenter
+  decrease: Diminuer
+  confirm_cancel: Annuler et supprimer
+  keep_download: Continuer le téléchargement
+filter:
+  all: Tout
+  active: En cours
+  completed: Terminées
+  failed: Échouées
+status:
+  queued: En attente
+  fetching: Récupération des infos
+  downloading: Téléchargement
+  processing: Traitement
+  paused: En pause
+  completed: Terminé
+  failed: Échoué
+  cancelled: Annulé
+stage:
+  download: Téléchargement
+  merge: Fusion de l'audio et de la vidéo
+  audio: Conversion de l'audio
+  processing: Traitement
+  completed: Terminé
+card:
+  cancel_confirm: Annuler et supprimer le fichier partiel ?
+  progress: "%{done} sur %{total}"
+  downloaded: "%{done} téléchargés"
+  items: "%{done} sur %{total} éléments"
+  items_done: "%{done} éléments"
+  speed: "%{speed}/s"
+  eta: "%{eta} restantes"
+  saved_to: "Enregistré dans %{path}"
+  saved_to_label: Enregistré dans
+empty:
+  all:
+    title: Aucun téléchargement pour le moment
+    body: Collez un lien ci-dessus pour commencer un téléchargement.
+  active:
+    title: Rien en cours
+    body: Les nouveaux téléchargements apparaîtront ici.
+  completed:
+    title: Aucun téléchargement terminé
+    body: Les téléchargements terminés apparaîtront ici.
+  failed:
+    title: Aucun téléchargement échoué
+    body: Les téléchargements échoués apparaîtront ici.
+settings:
+  title: Paramètres
+  language: Langue
+  theme: Thème
+  theme_system: Système
+  theme_light: Clair
+  theme_dark: Sombre
+  download_dir: Dossier de téléchargement
+  download_dir_placeholder: Dossier Téléchargements du système
+  download_dir_hint: Laissez vide pour utiliser le dossier Téléchargements du système.
+  concurrent: Téléchargements simultanés
+  speed_limit: Limite de vitesse (KiB/s)
+  speed_unlimited: Illimitée
+  speed_invalid: Saisissez un nombre entier ou laissez vide pour ne pas limiter.
+  tools: Outils externes
+  tool_found: Trouvé
+  tool_missing: Manquant
+languages:
+  en: English
+  ar: العربية
+  fr: Français
+error:
+  invalid_url: Ce lien semble incorrect. Utilisez une adresse http ou https complète.
+  network: Un problème réseau a interrompu le téléchargement. Vérifiez votre connexion et réessayez.
+  site_refused: Le site a refusé le téléchargement. Le lien a peut-être expiré.
+  unsupported: Ce lien n'est pas pris en charge.
+  tool_missing: Un outil requis est manquant. Installez yt-dlp, ffmpeg ou gallery-dl et réessayez.
+  process_failed: Le téléchargement a échoué. Réessayez.
+  io: Impossible d'enregistrer le fichier. Vérifiez le dossier et l'espace libre.
+  database: Impossible de mettre à jour l'historique des téléchargements.
+  cancelled: Le téléchargement a été annulé.
+  unknown: Une erreur s'est produite. Réessayez.

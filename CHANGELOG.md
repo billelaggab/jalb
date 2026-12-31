@@ -12,3 +12,29 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - README, developer and user documentation
 - Contribution guidelines
 - Apache-2.0 license
+- Core task model, error codes and the command/event internal API
+- Download manager with queue, concurrency limit, pause, resume, cancel,
+  retry, remove and startup recovery
+- SQLite task storage with migrations and settings persistence
+- `yt-dlp`, `gallery-dl` and HTTP engines behind the `Engine` trait; the HTTP
+  engine resumes with `Range` and `If-Range`
+- Process helpers that pass arguments as lists, use a job object / process
+  group on cancellation and never go through a shell
+- External tool detection (`yt-dlp`, `ffmpeg`, `gallery-dl`)
+- GPUI main window: top bar with URL input, URL validation errors, filter
+  sidebar with counts, task cards with progress, details, status icon and
+  label, per-task controls, empty states and a settings panel
+- Settings panel for language, theme, destination folder, concurrency, speed
+  limit and tool status; cancel confirmation when a partial file would be
+  deleted, direct cancel for queued tasks
+- Brand theme tokens for light and dark themes in `src/ui/theme.rs`
+- Translations for English, Arabic and French (`locales/`) with RTL layout
+  support and LTR isolation for URLs and paths
+- `gpui-base`, `gpui-kit-assets` and `gpui_platform` dependencies for RTL
+  layout, icons and window bootstrap
+
+### Changed
+- Core API extended with `Event::Snapshot`, `Event::Updated`,
+  `Event::SettingsChanged` and `Command::UpdateSettings`; `Event::Failed`
+  carries only the error code and details, and `Command::Remove` keeps the
+  downloaded file

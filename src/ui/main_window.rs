@@ -1,0 +1,1574 @@
+//! Main window view: top bar, filters, download cards and settings.
+//!
+//! This module only renders state and sends [`Command`]s. It never touches
+//! the filesystem, the database or an engine directly.
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Task as GpuiTask, Window, WindowAppearance, div, px,
+};
+use gpui_base::{LayoutDirection, LogicalStyledExt};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::progress::Progress;
+use gpui_component::scroll::ScrollableElement;
+use gpui_component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit_assets::IconName;
+use rust_i18n::t;
+
+use jalb::core::{
+    Command, CommandSender, ErrorCode, Event, EventReceiver, Options, Status, Task as DownloadTask,
+    TaskId, parse_http_url,
+};
+use jalb::storage::{MAX_CONCURRENT_LIMIT, SUPPORTED_LANGUAGES, SUPPORTED_THEMES, Settings};
+use jalb::tools::ToolStatus;
+
+use super::theme;
+
+/// Sidebar filter over the task list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    Active,
+    Completed,
+    Failed,
+}
+
+impl Filter {
+    const ALL: [Filter; 4] = [
+        Filter::All,
+        Filter::Active,
+        Filter::Completed,
+        Filter::Failed,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Filter::All => "all",
+            Filter::Active => "active",
+            Filter::Completed => "completed",
+            Filter::Failed => "failed",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Filter::All => IconName::Inbox,
+            Filter::Active => IconName::ArrowDownToLine,
+            Filter::Completed => IconName::CircleCheck,
+            Filter::Failed => IconName::CircleAlert,
+        }
+    }
+
+    /// Whether a task with `status` belongs to this filter.
+    ///
+    /// `Cancelled` tasks are only listed under `All`.
+    fn matches(self, status: Status) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Active => !matches!(
+                status,
+                Status::Completed | Status::Failed | Status::Cancelled
+            ),
+            Filter::Completed => status == Status::Completed,
+            Filter::Failed => status == Status::Failed,
+        }
+    }
+}
+
+/// The application's single main window view.
+pub struct MainWindow {
+    commands: CommandSender,
+    tasks: Vec<DownloadTask>,
+    settings: Settings,
+    appearance: WindowAppearance,
+    filter: Filter,
+    url_input: Entity<InputState>,
+    url_error: Option<ErrorCode>,
+    pending_cancel: Option<TaskId>,
+    settings_open: bool,
+    folder_input: Entity<InputState>,
+    speed_input: Entity<InputState>,
+    speed_error: bool,
+    tools: ToolStatus,
+    _subscriptions: Vec<Subscription>,
+    _event_task: GpuiTask<()>,
+}
+
+impl MainWindow {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commands: CommandSender,
+        mut events: EventReceiver,
+        settings: Settings,
+    ) -> Self {
+        let settings = settings.normalized();
+        let appearance = window.appearance();
+        rust_i18n::set_locale(&settings.language);
+        LayoutDirection::from_locale(&settings.language).set_global(cx);
+        theme::apply(cx, &settings.theme, appearance);
+
+        let url_placeholder = t!("url.placeholder").to_string();
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(url_placeholder)
+                .clean_on_escape()
+                .submit_on_enter(true)
+        });
+
+        let folder_placeholder = t!("settings.download_dir_placeholder").to_string();
+        let folder_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(folder_placeholder)
+                .clean_on_escape()
+                .submit_on_enter(true)
+        });
+        let folder_value = settings.download_dir.clone();
+        folder_input.update(cx, |state, cx| {
+            state.set_value(folder_value, window, cx);
+        });
+
+        let speed_placeholder = t!("settings.speed_unlimited").to_string();
+        let speed_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(speed_placeholder)
+                .clean_on_escape()
+                .submit_on_enter(true)
+        });
+        let speed_value = speed_text(settings.speed_limit_kbps);
+        speed_input.update(cx, |state, cx| {
+            state.set_value(speed_value, window, cx);
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &url_input,
+            window,
+            |this, _state, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit_url(window, cx),
+                InputEvent::Change => {
+                    if this.url_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &folder_input,
+            window,
+            |this, _state, event, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_folder(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &speed_input,
+            window,
+            |this, _state, event, _window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => this.apply_speed(cx),
+                InputEvent::Change if this.speed_error => {
+                    this.speed_error = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            let appearance = window.appearance();
+            if this.appearance != appearance {
+                this.appearance = appearance;
+                if this.settings.theme == "system" {
+                    theme::apply(cx, &this.settings.theme, appearance);
+                    cx.notify();
+                }
+            }
+        }));
+
+        let event_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.recv().await {
+                let handled = this.update_in(cx, |this, window, cx| {
+                    this.apply_event(event, window, cx);
+                    cx.notify();
+                });
+                if handled.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            commands,
+            tasks: Vec::new(),
+            settings,
+            appearance,
+            filter: Filter::All,
+            url_input,
+            url_error: None,
+            pending_cancel: None,
+            settings_open: false,
+            folder_input,
+            speed_input,
+            speed_error: false,
+            tools: ToolStatus::detect(),
+            _subscriptions: subscriptions,
+            _event_task: event_task,
+        }
+    }
+
+    /// Applies one manager event to the view state.
+    fn apply_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Snapshot(tasks) => {
+                self.tasks = tasks;
+                self.sort_tasks();
+                self.reconcile_pending_cancel();
+            }
+            Event::Added(task) | Event::Updated(task) => {
+                self.upsert_task(task);
+                self.reconcile_pending_cancel();
+            }
+            Event::StatusChanged(id, status) => {
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+                    task.status = status;
+                }
+                self.reconcile_pending_cancel();
+            }
+            Event::Progress(id, progress) => {
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+                    task.progress = progress;
+                }
+            }
+            Event::Failed(id, error) => {
+                if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+                    task.error = Some(error);
+                }
+                self.reconcile_pending_cancel();
+            }
+            Event::Removed(id) => {
+                self.tasks.retain(|task| task.id != id);
+                self.reconcile_pending_cancel();
+            }
+            Event::SettingsChanged(settings) => self.apply_settings(settings, window, cx),
+        }
+    }
+
+    fn upsert_task(&mut self, task: DownloadTask) {
+        if let Some(existing) = self.tasks.iter_mut().find(|item| item.id == task.id) {
+            *existing = task;
+        } else {
+            self.tasks.push(task);
+        }
+        self.sort_tasks();
+    }
+
+    /// Newest tasks first, with the id as a tie breaker.
+    fn sort_tasks(&mut self) {
+        self.tasks.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+    }
+
+    /// Drops a pending cancel confirmation once the task can no longer delete
+    /// a partial file (it left the active or paused state, or it is gone).
+    fn reconcile_pending_cancel(&mut self) {
+        let Some(id) = self.pending_cancel else {
+            return;
+        };
+        let still_deletable = self.tasks.iter().any(|task| {
+            task.id == id && (task.status == Status::Paused || task.status.is_active())
+        });
+        if !still_deletable {
+            self.pending_cancel = None;
+        }
+    }
+
+    /// Applies settings echoed by the manager, which is the single source of
+    /// truth for persisted preferences.
+    fn apply_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = settings.normalized();
+        let previous = std::mem::replace(&mut self.settings, settings.clone());
+
+        if previous.language != settings.language {
+            rust_i18n::set_locale(&settings.language);
+            LayoutDirection::from_locale(&settings.language).set_global(cx);
+            let url_placeholder = t!("url.placeholder").to_string();
+            self.url_input.update(cx, |state, cx| {
+                state.set_placeholder(url_placeholder, window, cx);
+            });
+            let folder_placeholder = t!("settings.download_dir_placeholder").to_string();
+            self.folder_input.update(cx, |state, cx| {
+                state.set_placeholder(folder_placeholder, window, cx);
+            });
+            let speed_placeholder = t!("settings.speed_unlimited").to_string();
+            self.speed_input.update(cx, |state, cx| {
+                state.set_placeholder(speed_placeholder, window, cx);
+            });
+        }
+        if previous.theme != settings.theme {
+            theme::apply(cx, &settings.theme, self.appearance);
+        }
+        if previous.download_dir != settings.download_dir {
+            let folder = settings.download_dir.clone();
+            self.folder_input
+                .update(cx, |state, cx| state.set_value(folder, window, cx));
+        }
+        if previous.speed_limit_kbps != settings.speed_limit_kbps {
+            let speed = speed_text(settings.speed_limit_kbps);
+            self.speed_input
+                .update(cx, |state, cx| state.set_value(speed, window, cx));
+            self.speed_error = false;
+        }
+        cx.notify();
+    }
+
+    fn send_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        let _ = self.commands.send(command);
+        cx.notify();
+    }
+
+    /// Sends a settings change; the manager persists it and echoes
+    /// `Event::SettingsChanged` when it is applied.
+    fn update_settings(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
+        let mut next = self.settings.clone();
+        change(&mut next);
+        let _ = self.commands.send(Command::UpdateSettings(next));
+        cx.notify();
+    }
+
+    fn submit_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.url_input.read(cx).value();
+        let trimmed = raw.trim().to_string();
+        if let Err(error) = parse_http_url(&trimmed) {
+            self.url_error = Some(error.code);
+            cx.notify();
+            return;
+        }
+        if self
+            .commands
+            .send(Command::Add {
+                url: trimmed,
+                options: Options::default(),
+            })
+            .is_err()
+        {
+            self.url_error = Some(ErrorCode::Unknown);
+            cx.notify();
+            return;
+        }
+        self.url_error = None;
+        self.url_input
+            .update(cx, |state, cx| state.clean(window, cx));
+        cx.notify();
+    }
+
+    fn paste_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.url_input
+                .update(cx, |state, cx| state.focus(window, cx));
+            return;
+        };
+        let text = text.trim().to_string();
+        self.url_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.url_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        self.url_error = None;
+        cx.notify();
+    }
+
+    fn on_cancel_click(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let Some(status) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .map(|task| task.status)
+        else {
+            return;
+        };
+        if status == Status::Queued {
+            self.pending_cancel = None;
+            let _ = self.commands.send(Command::Cancel(id));
+        } else {
+            self.pending_cancel = Some(id);
+        }
+        cx.notify();
+    }
+
+    fn on_confirm_cancel(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        self.pending_cancel = None;
+        self.send_command(Command::Cancel(id), cx);
+    }
+
+    fn keep_download(&mut self, cx: &mut Context<Self>) {
+        self.pending_cancel = None;
+        cx.notify();
+    }
+
+    fn select_language(&mut self, language: &'static str, cx: &mut Context<Self>) {
+        if self.settings.language != language {
+            self.update_settings(cx, |settings| {
+                settings.language = language.to_string();
+            });
+        }
+    }
+
+    fn select_theme(&mut self, selected: &'static str, cx: &mut Context<Self>) {
+        if self.settings.theme != selected {
+            self.update_settings(cx, |settings| {
+                settings.theme = selected.to_string();
+            });
+        }
+    }
+
+    fn apply_folder(&mut self, cx: &mut Context<Self>) {
+        let value = self.folder_input.read(cx).value().trim().to_string();
+        if value != self.settings.download_dir {
+            self.update_settings(cx, |settings| {
+                settings.download_dir = value;
+            });
+        }
+    }
+
+    fn adjust_concurrent(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let current = i64::from(self.settings.max_concurrent);
+        let limit = i64::from(MAX_CONCURRENT_LIMIT);
+        let next = (current + i64::from(delta)).clamp(1, limit) as u32;
+        if next != self.settings.max_concurrent {
+            self.update_settings(cx, |settings| {
+                settings.max_concurrent = next;
+            });
+        }
+    }
+
+    fn apply_speed(&mut self, cx: &mut Context<Self>) {
+        let raw = self.speed_input.read(cx).value().trim().to_string();
+        let parsed = if raw.is_empty() {
+            Ok(0)
+        } else {
+            raw.parse::<u32>()
+        };
+        match parsed {
+            Ok(value) => {
+                self.speed_error = false;
+                if value != self.settings.speed_limit_kbps {
+                    self.update_settings(cx, |settings| {
+                        settings.speed_limit_kbps = value;
+                    });
+                } else {
+                    cx.notify();
+                }
+            }
+            Err(_) => {
+                self.speed_error = true;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Icon-only action button with a tooltip and an accessibility label.
+    fn icon_action(
+        id: String,
+        icon: IconName,
+        label: String,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Button {
+        Button::new(SharedString::from(id))
+            .ghost()
+            .icon(icon)
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+    }
+
+    fn tool_row(
+        name: &'static str,
+        found: bool,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (icon, label, color) = if found {
+            (
+                IconName::CircleCheck,
+                t!("settings.tool_found").to_string(),
+                theme.success,
+            )
+        } else {
+            (
+                IconName::CircleAlert,
+                t!("settings.tool_missing").to_string(),
+                theme::error(theme),
+            )
+        };
+        h_flex()
+            .flex_row_dir(cx)
+            .items_center()
+            .justify_between()
+            .w_full()
+            .gap(theme::SPACE_SM)
+            .child(
+                theme::body(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme::text(theme)),
+                )
+                .child(name),
+            )
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .gap(theme::SPACE_XS)
+                    .child(Icon::new(icon).with_size(px(16.)).text_color(color))
+                    .child(
+                        theme::caption(div().text_color(color).whitespace_nowrap()).child(label),
+                    ),
+            )
+    }
+
+    fn render_top_bar(
+        &self,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let url_label = t!("url.placeholder").to_string();
+        let add_label = t!("action.add").to_string();
+        let settings_label = t!("action.settings").to_string();
+
+        let header = h_flex()
+            .flex_row_dir(cx)
+            .items_center()
+            .w_full()
+            .gap(theme::SPACE_MD)
+            .px(theme::SPACE_LG)
+            .py(theme::SPACE_MD)
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .child(
+                        theme::title(div().text_color(theme::text(theme)))
+                            .child(t!("app.name").to_string()),
+                    )
+                    .child(
+                        theme::caption(div().text_color(theme::text_muted(theme)))
+                            .child(t!("app.tagline").to_string()),
+                    ),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.url_input)
+                        .aria_label(url_label)
+                        .cleanable(true),
+                ),
+            )
+            .child(
+                Button::new("add-url")
+                    .primary()
+                    .label(add_label)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_url(window, cx))),
+            )
+            .child(
+                Button::new("toggle-settings")
+                    .ghost()
+                    .selected(self.settings_open)
+                    .icon(IconName::Settings)
+                    .tooltip(settings_label.clone())
+                    .accessibility_label(settings_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = !this.settings_open;
+                        cx.notify();
+                    })),
+            );
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .bg(theme::background(theme))
+            .border_b_1()
+            .border_color(theme::border(theme))
+            .child(header)
+            .when_some(self.url_error, |this, code| {
+                this.child(
+                    h_flex()
+                        .flex_row_dir(cx)
+                        .items_start()
+                        .gap(theme::SPACE_XS)
+                        .w_full()
+                        .px(theme::SPACE_LG)
+                        .pb(theme::SPACE_SM)
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .with_size(px(16.))
+                                .text_color(theme::error(theme))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            theme::body(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_color(theme::error(theme)),
+                            )
+                            .child(t!(code.message_key()).to_string()),
+                        ),
+                )
+            })
+    }
+
+    fn filter_button(
+        &self,
+        filter: Filter,
+        count: usize,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let label = t!(format!("filter.{}", filter.key())).to_string();
+        let selected = self.filter == filter && !self.settings_open;
+        let icon_color = if selected {
+            theme.primary
+        } else {
+            theme::text_muted(theme)
+        };
+        Button::new(SharedString::from(format!("filter-{}", filter.key())))
+            .ghost()
+            .selected(selected)
+            .w_full()
+            .accessibility_label(format!("{label}, {count}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.filter = filter;
+                this.settings_open = false;
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .w_full()
+                    .gap(theme::SPACE_SM)
+                    .child(
+                        Icon::new(filter.icon())
+                            .with_size(px(16.))
+                            .text_color(icon_color),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(
+                        theme::caption(div().text_color(theme::text_muted(theme)))
+                            .child(count.to_string()),
+                    ),
+            )
+    }
+
+    fn render_sidebar(
+        &self,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        v_flex()
+            .w(px(220.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme::surface(theme))
+            .border_e(px(1.), cx)
+            .border_color(theme::border(theme))
+            .p(theme::SPACE_MD)
+            .gap(theme::SPACE_XS)
+            .child(
+                theme::caption(
+                    div()
+                        .px(theme::SPACE_SM)
+                        .pb(theme::SPACE_XS)
+                        .text_color(theme::text_muted(theme))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(t!("sidebar.title").to_string()),
+            )
+            .children(Filter::ALL.into_iter().map(|filter| {
+                let count = self
+                    .tasks
+                    .iter()
+                    .filter(|task| filter.matches(task.status))
+                    .count();
+                self.filter_button(filter, count, theme, cx)
+            }))
+    }
+
+    fn render_empty_state(
+        &self,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let key = self.filter.key();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(theme::SPACE_MD)
+            .p(theme::SPACE_2XL)
+            .child(
+                div()
+                    .size(px(48.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::RADIUS_MD)
+                    .bg(theme::surface(theme))
+                    .child(
+                        Icon::new(self.filter.icon())
+                            .with_size(px(20.))
+                            .text_color(theme::text_muted(theme)),
+                    ),
+            )
+            .child(
+                theme::heading(
+                    div()
+                        .text_color(theme::text(theme))
+                        .whitespace_normal()
+                        .text_center(),
+                )
+                .child(t!(format!("empty.{key}.title")).to_string()),
+            )
+            .child(
+                theme::body(
+                    div()
+                        .text_color(theme::text_muted(theme))
+                        .whitespace_normal()
+                        .text_center(),
+                )
+                .child(t!(format!("empty.{key}.body")).to_string()),
+            )
+            .when(self.filter == Filter::All, |this| {
+                this.child(
+                    Button::new("empty-paste-link")
+                        .outline()
+                        .icon(IconName::ClipboardPaste)
+                        .label(t!("action.paste_link").to_string())
+                        .on_click(cx.listener(|this, _, window, cx| this.paste_link(window, cx))),
+                )
+            })
+    }
+
+    fn task_controls(
+        &self,
+        task: &DownloadTask,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = task.id;
+        let status = task.status;
+        let pause_label = t!("action.pause").to_string();
+        let resume_label = t!("action.resume").to_string();
+        let cancel_label = t!("action.cancel").to_string();
+        let retry_label = t!("action.retry").to_string();
+        let remove_label = t!("action.remove").to_string();
+
+        h_flex()
+            .flex_row_dir(cx)
+            .items_center()
+            .flex_shrink_0()
+            .gap(theme::SPACE_XS)
+            .when(status == Status::Queued || status.is_active(), |this| {
+                this.child(Self::icon_action(
+                    format!("pause-{id}"),
+                    IconName::Pause,
+                    pause_label.clone(),
+                    cx,
+                    move |this, cx| this.send_command(Command::Pause(id), cx),
+                ))
+            })
+            .when(status == Status::Paused, |this| {
+                this.child(Self::icon_action(
+                    format!("resume-{id}"),
+                    IconName::Play,
+                    resume_label.clone(),
+                    cx,
+                    move |this, cx| this.send_command(Command::Resume(id), cx),
+                ))
+            })
+            .when(
+                matches!(
+                    status,
+                    Status::Queued
+                        | Status::Fetching
+                        | Status::Downloading
+                        | Status::Processing
+                        | Status::Paused
+                ),
+                |this| {
+                    let confirming = self.pending_cancel == Some(id);
+                    this.child(
+                        Self::icon_action(
+                            format!("cancel-{id}"),
+                            IconName::X,
+                            cancel_label.clone(),
+                            cx,
+                            move |this, cx| this.on_cancel_click(id, cx),
+                        )
+                        .danger()
+                        .outline()
+                        .disabled(confirming),
+                    )
+                },
+            )
+            .when(status == Status::Failed, |this| {
+                this.child(Self::icon_action(
+                    format!("retry-{id}"),
+                    IconName::RotateCcw,
+                    retry_label.clone(),
+                    cx,
+                    move |this, cx| this.send_command(Command::Retry(id), cx),
+                ))
+            })
+            .when(status.is_removable(), |this| {
+                this.child(Self::icon_action(
+                    format!("remove-{id}"),
+                    IconName::Trash,
+                    remove_label.clone(),
+                    cx,
+                    move |this, cx| this.send_command(Command::Remove(id), cx),
+                ))
+            })
+    }
+
+    fn render_task_card(
+        &self,
+        task: &DownloadTask,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = task.id;
+        let status = task.status;
+        let color = theme::status_color(status, theme);
+        let status_label = t!(format!("status.{}", status.as_db_str())).to_string();
+
+        let explicit_title = task
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        let title_is_url = explicit_title.is_none();
+        let title_text = match explicit_title {
+            Some(title) => title.to_string(),
+            None => display_url_title(&task.url),
+        };
+        let progress_label = format!("{title_text}, {status_label}");
+
+        let mut title_div = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(theme::text(theme));
+        if title_is_url {
+            title_div = title_div.font_family(theme.mono_font_family.clone());
+        }
+        let title_el = theme::heading(title_div).child(if title_is_url {
+            ltr_isolate(&title_text)
+        } else {
+            title_text.clone()
+        });
+
+        let thumbnail = div()
+            .size(px(56.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_MD)
+            .bg(theme::fill(theme))
+            .child(
+                Icon::new(engine_icon(task.engine))
+                    .with_size(px(20.))
+                    .text_color(theme::text_muted(theme)),
+            );
+
+        let status_row = h_flex()
+            .flex_row_dir(cx)
+            .items_center()
+            .gap(theme::SPACE_XS)
+            .child(
+                Icon::new(theme::status_icon(status))
+                    .with_size(px(16.))
+                    .text_color(color),
+            )
+            .child(theme::caption(div().text_color(color).whitespace_nowrap()).child(status_label));
+
+        let has_url_line = !title_is_url;
+        let url_line = theme::caption(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(theme::text_muted(theme)),
+        )
+        .child(ltr_isolate(&task.url));
+
+        let fraction = task.progress.fraction();
+        let progress_value = match fraction {
+            Some(value) => value * 100.0,
+            None if status == Status::Completed => 100.0,
+            None => 0.0,
+        };
+        let loading = status.is_active() && fraction.is_none();
+        let progress = Progress::new(SharedString::from(format!("task-progress-{id}")))
+            .value(progress_value)
+            .color(color)
+            .loading(loading)
+            .h(theme::PROGRESS_HEIGHT)
+            .w_full()
+            .accessibility_label(progress_label);
+
+        let details = task_details(task);
+        let error_message = if status == Status::Failed {
+            Some(match &task.error {
+                Some(error) => t!(error.code.message_key()).to_string(),
+                None => t!("error.unknown").to_string(),
+            })
+        } else {
+            None
+        };
+        let saved_path = task
+            .output_path
+            .as_deref()
+            .map(|path| path.display().to_string());
+        let confirming = self.pending_cancel == Some(id);
+        let confirm_label = t!("card.cancel_confirm").to_string();
+        let confirm_cancel_label = t!("action.confirm_cancel").to_string();
+        let keep_label = t!("action.keep_download").to_string();
+        let controls = self.task_controls(task, cx);
+
+        let content = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(theme::SPACE_SM)
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_start()
+                    .justify_between()
+                    .gap(theme::SPACE_SM)
+                    .w_full()
+                    .child(title_el)
+                    .child(controls),
+            )
+            .child(status_row)
+            .when(has_url_line, |this| this.child(url_line))
+            .child(progress)
+            .when_some(details, |this, details| {
+                this.child(
+                    theme::caption(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(theme::text_muted(theme)),
+                    )
+                    .child(details),
+                )
+            })
+            .when_some(error_message, |this, message| {
+                this.child(
+                    h_flex()
+                        .flex_row_dir(cx)
+                        .items_start()
+                        .gap(theme::SPACE_XS)
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .with_size(px(16.))
+                                .text_color(theme::error(theme))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            theme::body(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_color(theme::error(theme)),
+                            )
+                            .child(message),
+                        ),
+                )
+            })
+            .when_some(saved_path, |this, path| {
+                this.child(
+                    h_flex()
+                        .flex_row_dir(cx)
+                        .items_center()
+                        .gap(theme::SPACE_XS)
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            theme::caption(
+                                div().flex_shrink_0().text_color(theme::text_muted(theme)),
+                            )
+                            .child(t!("card.saved_to_label").to_string()),
+                        )
+                        .child(
+                            theme::caption(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme::text_muted(theme)),
+                            )
+                            .child(ltr_isolate(&path)),
+                        ),
+                )
+            })
+            .when(confirming, |this| {
+                this.child(
+                    h_flex()
+                        .flex_row_dir(cx)
+                        .items_center()
+                        .flex_wrap()
+                        .gap(theme::SPACE_SM)
+                        .w_full()
+                        .p(theme::SPACE_SM)
+                        .rounded(theme::RADIUS_SM)
+                        .bg(theme::background(theme))
+                        .child(
+                            theme::body(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_color(theme::text(theme)),
+                            )
+                            .child(confirm_label),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("confirm-cancel-{id}")))
+                                .danger()
+                                .label(confirm_cancel_label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.on_confirm_cancel(id, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("keep-download-{id}")))
+                                .outline()
+                                .label(keep_label)
+                                .on_click(cx.listener(|this, _, _, cx| this.keep_download(cx))),
+                        ),
+                )
+            });
+
+        v_flex()
+            .w_full()
+            .p(theme::SPACE_LG)
+            .bg(theme::surface(theme))
+            .border_1()
+            .border_color(theme::border(theme))
+            .rounded(theme::RADIUS_MD)
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_start()
+                    .gap(theme::SPACE_MD)
+                    .w_full()
+                    .child(thumbnail)
+                    .child(content),
+            )
+    }
+
+    fn render_task_area(
+        &self,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let visible: Vec<&DownloadTask> = self
+            .tasks
+            .iter()
+            .filter(|task| self.filter.matches(task.status))
+            .collect();
+
+        let body = if visible.is_empty() {
+            self.render_empty_state(theme, cx).into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .p(theme::SPACE_XL)
+                .gap(theme::SPACE_MD)
+                .children(
+                    visible
+                        .into_iter()
+                        .map(|task| self.render_task_card(task, theme, cx)),
+                )
+                .into_any_element()
+        };
+
+        v_flex().size_full().overflow_y_scrollbar().child(body)
+    }
+
+    fn render_settings(
+        &self,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let header = h_flex()
+            .flex_row_dir(cx)
+            .items_center()
+            .justify_between()
+            .w_full()
+            .gap(theme::SPACE_MD)
+            .child(
+                theme::title(div().text_color(theme::text(theme)))
+                    .child(t!("settings.title").to_string()),
+            )
+            .child(Self::icon_action(
+                "close-settings".to_string(),
+                IconName::X,
+                t!("action.close_settings").to_string(),
+                cx,
+                |this, cx| {
+                    this.settings_open = false;
+                    cx.notify();
+                },
+            ));
+
+        let languages = h_flex()
+            .flex_row_dir(cx)
+            .flex_wrap()
+            .gap(theme::SPACE_SM)
+            .children(SUPPORTED_LANGUAGES.into_iter().map(|code| {
+                let label = t!(format!("languages.{code}")).to_string();
+                let selected = self.settings.language == code;
+                Button::new(SharedString::from(format!("language-{code}")))
+                    .outline()
+                    .selected(selected)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_language(code, cx)))
+            }));
+
+        let themes = h_flex()
+            .flex_row_dir(cx)
+            .flex_wrap()
+            .gap(theme::SPACE_SM)
+            .children(SUPPORTED_THEMES.into_iter().map(|code| {
+                let (label, icon) = match code {
+                    "light" => (t!("settings.theme_light").to_string(), IconName::Sun),
+                    "dark" => (t!("settings.theme_dark").to_string(), IconName::Moon),
+                    _ => (t!("settings.theme_system").to_string(), IconName::Monitor),
+                };
+                let selected = self.settings.theme == code;
+                Button::new(SharedString::from(format!("theme-{code}")))
+                    .outline()
+                    .selected(selected)
+                    .icon(icon)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_theme(code, cx)))
+            }));
+
+        let folder_block = v_flex()
+            .w_full()
+            .gap(theme::SPACE_XS)
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .gap(theme::SPACE_SM)
+                    .w_full()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.folder_input)
+                                .aria_label(t!("settings.download_dir").to_string())
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(
+                        Button::new("apply-folder")
+                            .outline()
+                            .label(t!("action.apply_folder").to_string())
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_folder(cx))),
+                    ),
+            )
+            .child(
+                theme::caption(div().text_color(theme::text_muted(theme)))
+                    .child(t!("settings.download_dir_hint").to_string()),
+            );
+
+        let count = self.settings.max_concurrent;
+        let concurrent_controls = h_flex()
+            .flex_row_dir(cx)
+            .items_center()
+            .gap(theme::SPACE_SM)
+            .child(
+                Button::new("concurrent-decrease")
+                    .outline()
+                    .icon(IconName::Minus)
+                    .tooltip(t!("action.decrease").to_string())
+                    .accessibility_label(t!("action.decrease").to_string())
+                    .disabled(count <= 1)
+                    .on_click(cx.listener(|this, _, _, cx| this.adjust_concurrent(-1, cx))),
+            )
+            .child(
+                theme::heading(
+                    div()
+                        .w(px(40.))
+                        .text_center()
+                        .text_color(theme::text(theme)),
+                )
+                .child(count.to_string()),
+            )
+            .child(
+                Button::new("concurrent-increase")
+                    .outline()
+                    .icon(IconName::Plus)
+                    .tooltip(t!("action.increase").to_string())
+                    .accessibility_label(t!("action.increase").to_string())
+                    .disabled(count >= MAX_CONCURRENT_LIMIT)
+                    .on_click(cx.listener(|this, _, _, cx| this.adjust_concurrent(1, cx))),
+            );
+
+        let speed_controls = v_flex()
+            .w_full()
+            .gap(theme::SPACE_XS)
+            .child(
+                div().w(px(180.)).child(
+                    Input::new(&self.speed_input)
+                        .aria_label(t!("settings.speed_limit").to_string())
+                        .cleanable(true),
+                ),
+            )
+            .when(self.speed_error, |this| {
+                this.child(
+                    h_flex()
+                        .flex_row_dir(cx)
+                        .items_start()
+                        .gap(theme::SPACE_XS)
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .with_size(px(16.))
+                                .text_color(theme::error(theme))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            theme::caption(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_color(theme::error(theme)),
+                            )
+                            .child(t!("settings.speed_invalid").to_string()),
+                        ),
+                )
+            })
+            .when(
+                !self.speed_error && self.settings.speed_limit_kbps == 0,
+                |this| {
+                    this.child(
+                        theme::caption(div().text_color(theme::text_muted(theme)))
+                            .child(t!("settings.speed_unlimited").to_string()),
+                    )
+                },
+            );
+
+        let tools_box = v_flex()
+            .w_full()
+            .gap(theme::SPACE_SM)
+            .p(theme::SPACE_MD)
+            .rounded(theme::RADIUS_MD)
+            .bg(theme::surface(theme))
+            .border_1()
+            .border_color(theme::border(theme))
+            .child(Self::tool_row(
+                "yt-dlp",
+                self.tools.yt_dlp.is_some(),
+                theme,
+                cx,
+            ))
+            .child(Self::tool_row(
+                "ffmpeg",
+                self.tools.ffmpeg.is_some(),
+                theme,
+                cx,
+            ))
+            .child(Self::tool_row(
+                "gallery-dl",
+                self.tools.gallery_dl.is_some(),
+                theme,
+                cx,
+            ));
+
+        let content = v_flex()
+            .w_full()
+            .p(theme::SPACE_XL)
+            .gap(theme::SPACE_XL)
+            .child(header)
+            .child(settings_section(
+                t!("settings.language").to_string(),
+                theme,
+                languages,
+            ))
+            .child(settings_section(
+                t!("settings.theme").to_string(),
+                theme,
+                themes,
+            ))
+            .child(settings_section(
+                t!("settings.download_dir").to_string(),
+                theme,
+                folder_block,
+            ))
+            .child(settings_section(
+                t!("settings.concurrent").to_string(),
+                theme,
+                concurrent_controls,
+            ))
+            .child(settings_section(
+                t!("settings.speed_limit").to_string(),
+                theme,
+                speed_controls,
+            ))
+            .child(settings_section(
+                t!("settings.tools").to_string(),
+                theme,
+                tools_box,
+            ));
+
+        v_flex().size_full().overflow_y_scrollbar().child(content)
+    }
+
+    fn render_body(
+        &self,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let main: AnyElement = if self.settings_open {
+            self.render_settings(theme, cx).into_any_element()
+        } else {
+            self.render_task_area(theme, cx).into_any_element()
+        };
+
+        h_flex()
+            .flex_row_dir(cx)
+            .items_stretch()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(self.render_sidebar(theme, cx))
+            .child(div().flex_1().min_w_0().min_h_0().h_full().child(main))
+    }
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let top_bar = self.render_top_bar(&theme, cx);
+        let body = self.render_body(&theme, cx);
+
+        v_flex()
+            .size_full()
+            .bg(theme::background(&theme))
+            .text_color(theme::text(&theme))
+            .font_family(theme.font_family.clone())
+            .child(top_bar)
+            .child(body)
+    }
+}
+
+fn settings_section<E: IntoElement>(
+    label: String,
+    theme: &gpui_component::theme::Theme,
+    content: E,
+) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .gap(theme::SPACE_SM)
+        .child(
+            theme::caption(
+                div()
+                    .text_color(theme::text_muted(theme))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(label),
+        )
+        .child(content)
+}
+
+fn speed_text(kbps: u32) -> String {
+    if kbps == 0 {
+        String::new()
+    } else {
+        kbps.to_string()
+    }
+}
+
+fn engine_icon(engine: jalb::core::EngineKind) -> IconName {
+    match engine {
+        jalb::core::EngineKind::Ytdlp => IconName::Film,
+        jalb::core::EngineKind::Http => IconName::FileDown,
+        jalb::core::EngineKind::Gallery => IconName::Images,
+    }
+}
+
+/// Translation key for an engine stage string.
+fn stage_key(stage: &str) -> &'static str {
+    match stage {
+        "download" => "stage.download",
+        "merge" => "stage.merge",
+        "audio" => "stage.audio",
+        "completed" => "stage.completed",
+        _ => "stage.processing",
+    }
+}
+
+/// Title shown when a task has no metadata title: the URL without its scheme.
+fn display_url_title(url: &str) -> String {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let trimmed = without_scheme.trim_end_matches('/');
+    if trimmed.is_empty() {
+        url.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn ltr_isolate(value: &str) -> String {
+    format!("\u{2066}{value}\u{2069}")
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn format_eta(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+/// Formats the progress details line for a card, or returns `None` when there
+/// is nothing to show yet.
+fn task_details(task: &DownloadTask) -> Option<String> {
+    let status = task.status;
+    let progress = &task.progress;
+    let mut parts: Vec<String> = Vec::new();
+
+    if status.is_active() || status == Status::Paused {
+        if let Some(stage) = progress.stage.as_deref() {
+            parts.push(t!(stage_key(stage)).to_string());
+        }
+        if let Some(total) = progress.items_total {
+            let done = progress.items_done.unwrap_or(0).to_string();
+            let total = total.to_string();
+            parts.push(t!("card.items", done = done, total = total).to_string());
+        } else if let Some(total) = progress.total_bytes {
+            let done = format_bytes(progress.done_bytes);
+            let total = format_bytes(total);
+            parts.push(t!("card.progress", done = done, total = total).to_string());
+        } else if let Some(done) = progress.items_done {
+            let done = done.to_string();
+            parts.push(t!("card.items_done", done = done).to_string());
+        } else if progress.done_bytes > 0 {
+            let done = format_bytes(progress.done_bytes);
+            parts.push(t!("card.downloaded", done = done).to_string());
+        }
+        if status.is_active() {
+            if let Some(speed) = progress
+                .speed_bps
+                .filter(|speed| speed.is_finite() && *speed > 0.0)
+            {
+                let speed = format_bytes(speed.round() as u64);
+                parts.push(t!("card.speed", speed = speed).to_string());
+            }
+            if let Some(eta) = progress.eta_secs {
+                let eta = format_eta(eta);
+                parts.push(t!("card.eta", eta = eta).to_string());
+            }
+        }
+    } else if status == Status::Completed
+        && let Some(total) = progress.items_total
+    {
+        let done = progress.items_done.unwrap_or(total).to_string();
+        let total = total.to_string();
+        parts.push(t!("card.items", done = done, total = total).to_string());
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(
+            parts
+                .iter()
+                .map(|part| ltr_isolate(part))
+                .collect::<Vec<_>>()
+                .join(" \u{00B7} "),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_and_eta_formatting() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_eta(42), "0:42");
+        assert_eq!(format_eta(605), "10:05");
+        assert_eq!(format_eta(3661), "1:01:01");
+    }
+
+    #[test]
+    fn url_isolation_and_fallback_title() {
+        assert_eq!(
+            ltr_isolate("https://example.com"),
+            "\u{2066}https://example.com\u{2069}"
+        );
+        assert_eq!(
+            display_url_title("https://example.com/video/"),
+            "example.com/video"
+        );
+        assert_eq!(display_url_title("https://example.com/"), "example.com");
+        assert_eq!(display_url_title("https://"), "https://");
+    }
+
+    #[test]
+    fn filters_match_statuses() {
+        assert!(Filter::All.matches(Status::Cancelled));
+        assert!(Filter::Active.matches(Status::Queued));
+        assert!(Filter::Active.matches(Status::Downloading));
+        assert!(!Filter::Active.matches(Status::Cancelled));
+        assert!(Filter::Completed.matches(Status::Completed));
+        assert!(Filter::Failed.matches(Status::Failed));
+    }
+
+    #[test]
+    fn stage_keys_fall_back_to_processing() {
+        assert_eq!(stage_key("download"), "stage.download");
+        assert_eq!(stage_key("merge"), "stage.merge");
+        assert_eq!(stage_key("audio"), "stage.audio");
+        assert_eq!(stage_key("completed"), "stage.completed");
+        assert_eq!(stage_key("processing"), "stage.processing");
+        assert_eq!(stage_key("something-new"), "stage.processing");
+    }
+
+    #[test]
+    fn speed_text_hides_unlimited_value() {
+        assert_eq!(speed_text(0), "");
+        assert_eq!(speed_text(500), "500");
+    }
+}
