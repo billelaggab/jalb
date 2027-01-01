@@ -107,7 +107,12 @@ from `--print after_move:filepath` together with `--progress`. `stdout` and
 Data is written to a `.part` file and renamed when complete. Resuming uses
 `Range` and `If-Range` with a strong `ETag` or `Last-Modified`. A `206` reply
 continues; a `200` reply restarts. Parallel segments are used only when ranges
-are supported and the size is known, with a limited number of connections.
+are supported and the size is known, with a limited number of connections:
+files of at least 4 MiB with a strong validator are split across at most four
+connections. Each segment's next offset is saved in the `.part.meta` JSON
+sidecar next to the `.part` file, so resume state needs no database table. A
+`200` reply, a mismatched validator or an unexpected `Content-Range` stops the
+other segments and restarts the file as a single stream.
 
 ### gallery-dl
 Progress is counted in completed files; the total may be unknown.
@@ -126,7 +131,8 @@ partial files. Cancelling also deletes them, after the processes have exited.
 SQLite runs in WAL mode and only the manager writes to it. Status is saved
 immediately and progress every few seconds. At startup, tasks left in
 `Fetching`, `Downloading` or `Processing` become `Paused`. HTTP resume relies on
-the actual partial file size, or per-segment records for parallel downloads.
+the actual partial file size, or per-segment records in the `.part.meta`
+sidecar for parallel downloads.
 
 ## 8. Security
 

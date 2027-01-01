@@ -32,7 +32,8 @@ CREATE TABLE downloads (
   `completed`, `failed`, `cancelled`
 - `engine`: `ytdlp`, `http`, `gallery`
 
-Parallel HTTP downloads will need an additional `segments` table.
+Parallel HTTP download segment positions and validators are stored in the
+`.part.meta` JSON sidecar next to the `.part` file, not in SQLite.
 
 ## Migrations
 

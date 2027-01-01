@@ -13,6 +13,8 @@ Implemented:
 - Download video and audio pages with `yt-dlp`
 - Download image galleries with `gallery-dl`
 - Download direct files over HTTP, with resume support (`Range`/`If-Range`)
+- Parallel segmented HTTP downloads for large files with range support (up to
+  four connections, per-segment resume)
 - Download queue with a configurable concurrency limit
 - Pause, resume, cancel, retry and remove from history
 - Persistent download history in SQLite, restored on startup
@@ -27,7 +29,6 @@ Implemented:
 Planned:
 
 - Searchable download history
-- Parallel segmented HTTP downloading
 - In-app tool download and update with SHA-256 verification
 
 ## Requirements

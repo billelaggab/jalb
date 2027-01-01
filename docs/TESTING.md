@@ -24,7 +24,11 @@ and French, Arabic script coverage, and lookup of every key in every language)
 and layout direction mapping (Arabic right-to-left; English and French
 left-to-right). Preview tests use a fake engine and a local HTTP server and
 check metadata events, cancellation and superseding by request id, thumbnail
-size, content-type and status limits, local caching and cleanup. GPUI views are
+size, content-type and status limits, local caching and cleanup. HTTP engine
+tests cover single-stream resume and parallel segments: full-file assembly,
+resume from saved per-segment positions, fallback to one stream when the server
+ignores `Range`, restart when a segment reply has a different validator, and
+keeping segment state on cancel until cleanup removes it. GPUI views are
 verified by `cargo check`/`clippy` and by manual runs.
 
 ## Arabic and RTL check

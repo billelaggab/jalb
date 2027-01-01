@@ -18,6 +18,10 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - SQLite task storage with migrations and settings persistence
 - `yt-dlp`, `gallery-dl` and HTTP engines behind the `Engine` trait; the HTTP
   engine resumes with `Range` and `If-Range`
+- Parallel segmented HTTP downloads: files of at least 4 MiB with a strong
+  validator and range support use up to four connections, save per-segment
+  positions in the `.part.meta` sidecar for resume, and fall back to a single
+  stream when ranges or validators do not match
 - Process helpers that pass arguments as lists, use a job object / process
   group on cancellation and never go through a shell
 - External tool detection (`yt-dlp`, `ffmpeg`, `gallery-dl`)

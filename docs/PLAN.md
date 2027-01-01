@@ -136,7 +136,7 @@ Visual rules are in [Brand Identity](BRAND.md).
 ### Phase 4: Files and images
 - [x] HTTP engine with resume
 - [x] `gallery-dl` integration
-- [ ] Parallel segmented downloading
+- [x] Parallel segmented downloading
 
 ### Phase 5: Release
 - [ ] Tool download and update with SHA-256 verification

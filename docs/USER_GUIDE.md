@@ -10,6 +10,10 @@
    the list. Jalb picks an engine and starts downloading.
 5. Watch progress, speed and time left on the download card.
 
+Large direct HTTP files from servers that support ranges are downloaded in
+parallel segments and resume from where each segment stopped. Servers without
+range support, or files without a stable validator, use one connection.
+
 If the link cannot be previewed, Jalb shows the error with **Retry** and
 **Add anyway** buttons; **Add anyway** downloads with the current options.
 **Dismiss** closes the preview. Starting another link replaces the preview.
