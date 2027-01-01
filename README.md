@@ -18,13 +18,14 @@ Implemented:
 - Persistent download history in SQLite, restored on startup
 - Settings for language, theme (light, dark, system), destination folder,
   concurrency and speed limit, plus a check for external tools
+- URL preview with title, uploader, duration, thumbnail and available
+  qualities
+- Audio-only mode, subtitles and playlists in the UI
 - Interface in English (default), Arabic and French, with RTL layout for
   Arabic
 
 Planned:
 
-- URL preview with title, thumbnail and available qualities
-- Audio-only mode, subtitles and playlists in the UI
 - Searchable download history
 - Parallel segmented HTTP downloading
 - In-app tool download and update with SHA-256 verification

@@ -30,6 +30,13 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - **Browse folder** button in settings that opens the system folder picker to
   fill the downloads folder field before applying it
 - **Play video** and **Open folder** buttons on completed download cards
+- URL preview: `Command::Preview`/`Command::CancelPreview` and
+  `Event::PreviewReady`/`Event::PreviewFailed`, with metadata probing in the
+  manager, bounded local thumbnail caching (15 second timeout, 5 MiB limit,
+  image content types only) and stale-request cleanup
+- Preview panel in the UI showing loading, error with **Retry**/**Add anyway**,
+  title, uploader, duration, thumbnail, quality choices from probed formats,
+  and **Audio only**, **Subtitles** and **Full playlist** options
 - Brand theme tokens for light and dark themes in `src/ui/theme.rs`
 - Translations for English, Arabic and French (`locales/`) with RTL layout
   support and LTR isolation for URLs and paths

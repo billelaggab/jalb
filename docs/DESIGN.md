@@ -20,6 +20,8 @@ one source of truth and makes the core testable without a window.
 ```rust
 enum Command {
     Add { url: String, options: Options },
+    Preview { request_id: u64, url: String },
+    CancelPreview { request_id: u64 },
     Pause(TaskId),
     Resume(TaskId),
     Cancel(TaskId),
@@ -37,6 +39,12 @@ enum Event {
     Failed(TaskId, TaskError),
     Removed(TaskId),
     SettingsChanged(Settings),
+    PreviewReady {
+        request_id: u64,
+        info: MediaInfo,
+        thumbnail: Option<PathBuf>,
+    },
+    PreviewFailed { request_id: u64, error: TaskError },
 }
 ```
 
@@ -55,13 +63,19 @@ changes are sent immediately and never dropped.
 ## 4. The Journey of a URL
 
 1. **Validation:** only `http` and `https` URLs are accepted.
-2. **Queueing:** the task is saved as `Queued`. A `Semaphore` limits
-   concurrency.
-3. **Fetching:** `yt-dlp -J` returns metadata. Most fields are optional.
-4. **Selection:** the UI offers choices such as "1080p" or "Audio only".
-5. **Downloading:** the engine reads progress line by line.
-6. **Processing:** merging or conversion.
-7. **Completion:** the final path is saved and the user is notified.
+2. **Preview:** the UI sends `Preview`; the manager probes the URL in a worker,
+   caches the thumbnail locally and returns `PreviewReady` or `PreviewFailed`.
+   The UI shows title, uploader, duration, thumbnail and quality choices, plus
+   audio-only, subtitles and full-playlist controls. A failed lookup can be
+   retried or added anyway. Stale responses are ignored by `request_id`.
+3. **Queueing:** **Download** sends `Add` with the chosen `Options`; the task
+   is saved as `Queued`. A `Semaphore` limits concurrency.
+4. **Fetching:** `yt-dlp -J` returns metadata. Most fields are optional.
+5. **Selection:** the requested quality, audio-only, subtitle and playlist
+   flags select the `yt-dlp` arguments; non-video engines use the defaults.
+6. **Downloading:** the engine reads progress line by line.
+7. **Processing:** merging or conversion.
+8. **Completion:** the final path is saved and the user is notified.
 
 ## 5. Engines
 

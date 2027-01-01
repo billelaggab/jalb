@@ -18,11 +18,14 @@ The normal test suite runs offline. It covers URL parsing, task transitions,
 manager behaviour with a fake engine, engine output parsing, the HTTP engine
 against a local server, SQLite persistence and recovery, settings, tool
 location, theme tokens and UI formatting helpers (bytes, ETA, filters, stage
-keys), translation catalogues (matching keys and placeholders across English,
-Arabic and French, Arabic script coverage, and lookup of every key in every
-language) and layout direction mapping (Arabic right-to-left; English and
-French left-to-right). GPUI views are verified by `cargo check`/`clippy` and by
-manual runs.
+keys, preview quality choices, option conversion, stale preview results),
+translation catalogues (matching keys and placeholders across English, Arabic
+and French, Arabic script coverage, and lookup of every key in every language)
+and layout direction mapping (Arabic right-to-left; English and French
+left-to-right). Preview tests use a fake engine and a local HTTP server and
+check metadata events, cancellation and superseding by request id, thumbnail
+size, content-type and status limits, local caching and cleanup. GPUI views are
+verified by `cargo check`/`clippy` and by manual runs.
 
 ## Arabic and RTL check
 

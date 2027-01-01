@@ -3,24 +3,28 @@
 //! This module only renders state and sends [`Command`]s. It never touches
 //! the filesystem, the database or an engine directly.
 
+use std::path::PathBuf;
+
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement,
-    PathPromptOptions, Render, SharedString, Styled, Subscription, Task as GpuiTask, Window,
-    WindowAppearance, div, px,
+    AnyElement, AppContext, Context, Entity, FontWeight, ImageSource, IntoElement, ObjectFit,
+    ParentElement, PathPromptOptions, Render, SharedString, Styled, StyledImage, Subscription,
+    Task as GpuiTask, Window, WindowAppearance, div, img, px,
 };
 use gpui_base::{LayoutDirection, LogicalStyledExt};
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::progress::Progress;
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 use jalb::core::{
-    Command, CommandSender, ErrorCode, Event, EventReceiver, Options, Status, Task as DownloadTask,
-    TaskId, parse_http_url,
+    Command, CommandSender, ErrorCode, Event, EventReceiver, MediaInfo, Options, Status,
+    Task as DownloadTask, TaskId, parse_http_url,
 };
 use jalb::storage::{MAX_CONCURRENT_LIMIT, SUPPORTED_LANGUAGES, SUPPORTED_THEMES, Settings};
 use jalb::tools::ToolStatus;
@@ -78,6 +82,160 @@ impl Filter {
     }
 }
 
+/// One quality choice offered by a URL preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityChoice {
+    Best,
+    Height(u32),
+}
+
+impl QualityChoice {
+    fn label(self) -> String {
+        match self {
+            QualityChoice::Best => t!("preview.quality_best").to_string(),
+            QualityChoice::Height(height) => format!("{height}p"),
+        }
+    }
+
+    fn height(self) -> Option<u32> {
+        match self {
+            QualityChoice::Best => None,
+            QualityChoice::Height(height) => Some(height),
+        }
+    }
+}
+
+/// Options selected for the next download added from the preview panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AddOptions {
+    /// Selected video height in pixels; `None` keeps the best available format.
+    quality: Option<u32>,
+    audio_only: bool,
+    subtitles: bool,
+    playlist: bool,
+}
+
+impl AddOptions {
+    fn to_core(&self) -> Options {
+        Options {
+            quality: if self.audio_only {
+                None
+            } else {
+                self.quality.map(|height| format!("{height}p"))
+            },
+            audio_only: self.audio_only,
+            subtitles: self.subtitles,
+            playlist: self.playlist,
+            ..Options::default()
+        }
+    }
+}
+
+/// View state of the URL preview panel.
+#[derive(Debug, Clone, PartialEq)]
+enum PreviewState {
+    Idle,
+    Loading {
+        request_id: u64,
+        url: String,
+    },
+    Ready {
+        request_id: u64,
+        url: String,
+        info: MediaInfo,
+        thumbnail: Option<PathBuf>,
+    },
+    Failed {
+        request_id: u64,
+        url: String,
+        error: ErrorCode,
+    },
+}
+
+impl PreviewState {
+    fn loading_id(&self) -> Option<u64> {
+        match self {
+            PreviewState::Loading { request_id, .. } => Some(*request_id),
+            _ => None,
+        }
+    }
+
+    fn url(&self) -> Option<&str> {
+        match self {
+            PreviewState::Idle => None,
+            PreviewState::Loading { url, .. }
+            | PreviewState::Ready { url, .. }
+            | PreviewState::Failed { url, .. } => Some(url),
+        }
+    }
+
+    fn is_loading_for(&self, url: &str) -> bool {
+        matches!(self, PreviewState::Loading { url: current, .. } if current == url)
+    }
+
+    fn is_addable_for(&self, url: &str) -> bool {
+        matches!(
+            self,
+            PreviewState::Ready { url: current, .. }
+                | PreviewState::Failed { url: current, .. }
+                if current == url
+        )
+    }
+
+    fn begin(&mut self, request_id: u64, url: String) {
+        *self = PreviewState::Loading { request_id, url };
+    }
+
+    fn apply_ready(
+        &mut self,
+        request_id: u64,
+        info: MediaInfo,
+        thumbnail: Option<PathBuf>,
+    ) -> bool {
+        match self {
+            PreviewState::Loading {
+                request_id: current,
+                url,
+            } if *current == request_id => {
+                let url = url.clone();
+                *self = PreviewState::Ready {
+                    request_id,
+                    url,
+                    info,
+                    thumbnail,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_failed(&mut self, request_id: u64, error: ErrorCode) -> bool {
+        match self {
+            PreviewState::Loading {
+                request_id: current,
+                url,
+            } if *current == request_id => {
+                let url = url.clone();
+                *self = PreviewState::Failed {
+                    request_id,
+                    url,
+                    error,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the in-flight request id, if any, and closes the panel.
+    fn dismiss(&mut self) -> Option<u64> {
+        let loading = self.loading_id();
+        *self = PreviewState::Idle;
+        loading
+    }
+}
+
 /// The application's single main window view.
 pub struct MainWindow {
     commands: CommandSender,
@@ -87,6 +245,9 @@ pub struct MainWindow {
     filter: Filter,
     url_input: Entity<InputState>,
     url_error: Option<ErrorCode>,
+    preview: PreviewState,
+    next_preview_id: u64,
+    add_options: AddOptions,
     pending_cancel: Option<TaskId>,
     settings_open: bool,
     folder_input: Entity<InputState>,
@@ -209,6 +370,9 @@ impl MainWindow {
             filter: Filter::All,
             url_input,
             url_error: None,
+            preview: PreviewState::Idle,
+            next_preview_id: 1,
+            add_options: AddOptions::default(),
             pending_cancel: None,
             settings_open: false,
             folder_input,
@@ -254,6 +418,18 @@ impl MainWindow {
                 self.reconcile_pending_cancel();
             }
             Event::SettingsChanged(settings) => self.apply_settings(settings, window, cx),
+            Event::PreviewReady {
+                request_id,
+                info,
+                thumbnail,
+            } => {
+                if self.preview.apply_ready(request_id, info, thumbnail) {
+                    self.add_options.quality = None;
+                }
+            }
+            Event::PreviewFailed { request_id, error } => {
+                self.preview.apply_failed(request_id, error.code);
+            }
         }
     }
 
@@ -342,6 +518,8 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Validates the URL field and either starts a preview, keeps waiting for
+    /// the current preview, or adds the previewed URL with the selected options.
     fn submit_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.url_input.read(cx).value();
         let trimmed = raw.trim().to_string();
@@ -350,11 +528,61 @@ impl MainWindow {
             cx.notify();
             return;
         }
+        if self.preview.is_loading_for(&trimmed) {
+            return;
+        }
+        if self.preview.is_addable_for(&trimmed) {
+            self.add_previewed_url(window, cx);
+            return;
+        }
+        self.begin_preview(trimmed, cx);
+    }
+
+    fn begin_preview(&mut self, url: String, cx: &mut Context<Self>) {
+        if let Some(previous) = self.preview.loading_id() {
+            let _ = self.commands.send(Command::CancelPreview {
+                request_id: previous,
+            });
+        }
+        let request_id = self.next_preview_id.max(1);
+        self.next_preview_id = request_id.wrapping_add(1);
+        self.url_error = None;
+        self.add_options.quality = None;
+        self.preview.begin(request_id, url.clone());
+        if self
+            .commands
+            .send(Command::Preview { request_id, url })
+            .is_err()
+        {
+            self.preview.apply_failed(request_id, ErrorCode::Unknown);
+        }
+        cx.notify();
+    }
+
+    fn retry_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.preview.url().map(str::to_string) else {
+            return;
+        };
+        self.begin_preview(url, cx);
+    }
+
+    fn dismiss_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(request_id) = self.preview.dismiss() {
+            let _ = self.commands.send(Command::CancelPreview { request_id });
+        }
+        self.add_options.quality = None;
+        cx.notify();
+    }
+
+    fn add_previewed_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.preview.url().map(str::to_string) else {
+            return;
+        };
         if self
             .commands
             .send(Command::Add {
-                url: trimmed,
-                options: Options::default(),
+                url: url.clone(),
+                options: self.add_options.to_core(),
             })
             .is_err()
         {
@@ -362,9 +590,42 @@ impl MainWindow {
             cx.notify();
             return;
         }
+        self.preview = PreviewState::Idle;
+        self.add_options.quality = None;
         self.url_error = None;
-        self.url_input
-            .update(cx, |state, cx| state.clean(window, cx));
+        let current = self.url_input.read(cx).value().trim().to_string();
+        if current == url {
+            self.url_input
+                .update(cx, |state, cx| state.clean(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn select_quality(&mut self, height: Option<u32>, cx: &mut Context<Self>) {
+        if self.add_options.audio_only {
+            return;
+        }
+        if self.add_options.quality != height {
+            self.add_options.quality = height;
+            cx.notify();
+        }
+    }
+
+    fn set_audio_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.add_options.audio_only = enabled;
+        if enabled {
+            self.add_options.quality = None;
+        }
+        cx.notify();
+    }
+
+    fn set_subtitles(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.add_options.subtitles = enabled;
+        cx.notify();
+    }
+
+    fn set_playlist(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.add_options.playlist = enabled;
         cx.notify();
     }
 
@@ -646,6 +907,418 @@ impl MainWindow {
                         ),
                 )
             })
+            .when(!matches!(self.preview, PreviewState::Idle), |this| {
+                this.child(self.render_preview_panel(theme, cx))
+            })
+    }
+
+    fn render_preview_thumbnail(
+        thumbnail: Option<&PathBuf>,
+        theme: &gpui_component::theme::Theme,
+    ) -> impl IntoElement + use<> {
+        let placeholder_icon = Icon::new(IconName::Image)
+            .with_size(px(24.))
+            .text_color(theme::text_muted(theme));
+        let fallback_color = theme::text_muted(theme);
+        div()
+            .w(px(160.))
+            .h(px(90.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(theme::RADIUS_MD)
+            .bg(theme::fill(theme))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_some(thumbnail, |this, path| {
+                this.child(
+                    img(ImageSource::from(path.to_path_buf()))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .with_fallback(move || {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::Image)
+                                        .with_size(px(24.))
+                                        .text_color(fallback_color),
+                                )
+                                .into_any_element()
+                        }),
+                )
+            })
+            .when(thumbnail.is_none(), |this| this.child(placeholder_icon))
+    }
+
+    fn render_option_checkboxes(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let audio_label = t!("preview.audio_only").to_string();
+        let subtitles_label = t!("preview.subtitles").to_string();
+        let playlist_label = t!("preview.playlist").to_string();
+        h_flex()
+            .flex_row_dir(cx)
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .gap(theme::SPACE_MD)
+            .child(
+                Checkbox::new("option-audio-only")
+                    .checked(self.add_options.audio_only)
+                    .label(audio_label)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_audio_only(*checked, cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("option-subtitles")
+                    .checked(self.add_options.subtitles)
+                    .label(subtitles_label)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_subtitles(*checked, cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("option-playlist")
+                    .checked(self.add_options.playlist)
+                    .label(playlist_label)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_playlist(*checked, cx);
+                    })),
+            )
+    }
+
+    fn render_quality_choices(
+        &self,
+        info: &MediaInfo,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let quality_label = t!("preview.quality").to_string();
+        h_flex()
+            .flex_row_dir(cx)
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .gap(theme::SPACE_SM)
+            .child(
+                theme::caption(
+                    div()
+                        .text_color(theme::text_muted(theme))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(quality_label.clone()),
+            )
+            .children(quality_choices(info).into_iter().map(|choice| {
+                let selected = self.add_options.quality == choice.height();
+                let height = choice.height();
+                let id = match height {
+                    Some(height) => format!("quality-{height}"),
+                    None => "quality-best".to_string(),
+                };
+                let label = choice.label();
+                Button::new(SharedString::from(id))
+                    .outline()
+                    .selected(selected)
+                    .disabled(self.add_options.audio_only)
+                    .label(label.clone())
+                    .accessibility_label(format!("{quality_label}: {label}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_quality(height, cx)))
+            }))
+    }
+
+    fn render_preview_ready(
+        &self,
+        url: &str,
+        info: &MediaInfo,
+        thumbnail: Option<&PathBuf>,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let explicit_title = info
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        let title_is_url = explicit_title.is_none();
+        let title_text = match explicit_title {
+            Some(title) => title.to_string(),
+            None => display_url_title(url),
+        };
+        let mut title_div = div()
+            .min_w_0()
+            .whitespace_normal()
+            .text_color(theme::text(theme));
+        if title_is_url {
+            title_div = title_div.font_family(theme.mono_font_family.clone());
+        }
+        let title_el = theme::heading(title_div).child(if title_is_url {
+            ltr_isolate(&title_text)
+        } else {
+            title_text
+        });
+
+        let mut metadata_parts: Vec<AnyElement> = Vec::new();
+        if let Some(uploader) = info
+            .uploader
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            metadata_parts.push(
+                theme::caption(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(theme::text_muted(theme)),
+                )
+                .child(t!("preview.uploader", name = uploader).to_string())
+                .into_any_element(),
+            );
+        }
+        if let Some(seconds) = info.duration_secs {
+            if !metadata_parts.is_empty() {
+                metadata_parts.push(
+                    theme::caption(div().text_color(theme::text_muted(theme)))
+                        .child("·")
+                        .into_any_element(),
+                );
+            }
+            let duration = ltr_isolate(&format_eta(seconds));
+            metadata_parts.push(
+                theme::caption(div().text_color(theme::text_muted(theme)))
+                    .child(t!("preview.duration", duration = duration).to_string())
+                    .into_any_element(),
+            );
+        }
+        let metadata = if metadata_parts.is_empty() {
+            None
+        } else {
+            Some(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme::SPACE_XS)
+                    .children(metadata_parts),
+            )
+        };
+        let url_line = theme::caption(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(theme::text_muted(theme)),
+        )
+        .child(ltr_isolate(url));
+        let close_label = t!("preview.dismiss").to_string();
+
+        let header = h_flex()
+            .flex_row_dir(cx)
+            .items_start()
+            .justify_between()
+            .gap(theme::SPACE_SM)
+            .w_full()
+            .child(div().flex_1().min_w_0().child(title_el))
+            .child(Self::icon_action(
+                "dismiss-preview".to_string(),
+                IconName::X,
+                close_label,
+                cx,
+                |this, cx| this.dismiss_preview(cx),
+            ));
+
+        let details = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(theme::SPACE_XS)
+            .child(header)
+            .when_some(metadata, |this, row| this.child(row))
+            .child(url_line);
+
+        let has_quality_choices = quality_choices(info).len() > 1;
+        let download_label = t!("preview.download").to_string();
+        v_flex()
+            .w_full()
+            .gap(theme::SPACE_SM)
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_start()
+                    .gap(theme::SPACE_MD)
+                    .w_full()
+                    .child(Self::render_preview_thumbnail(thumbnail, theme))
+                    .child(details),
+            )
+            .when(has_quality_choices, |this| {
+                this.child(self.render_quality_choices(info, theme, cx))
+            })
+            .child(self.render_option_checkboxes(cx))
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .gap(theme::SPACE_SM)
+                    .child(
+                        Button::new("download-preview")
+                            .primary()
+                            .icon(IconName::ArrowDownToLine)
+                            .label(download_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_previewed_url(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_preview_failed(
+        &self,
+        url: &str,
+        error: ErrorCode,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let message = t!(error.message_key()).to_string();
+        let add_anyway_label = t!("preview.add_anyway").to_string();
+        let retry_label = t!("action.retry").to_string();
+        let close_label = t!("preview.dismiss").to_string();
+        v_flex()
+            .w_full()
+            .gap(theme::SPACE_SM)
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_start()
+                    .gap(theme::SPACE_SM)
+                    .w_full()
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .with_size(px(16.))
+                            .text_color(theme::error(theme))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(theme::SPACE_XS)
+                            .child(
+                                theme::body(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_color(theme::error(theme)),
+                                )
+                                .child(message),
+                            )
+                            .child(
+                                theme::caption(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme::text_muted(theme)),
+                                )
+                                .child(ltr_isolate(url)),
+                            ),
+                    )
+                    .child(Self::icon_action(
+                        "dismiss-preview".to_string(),
+                        IconName::X,
+                        close_label,
+                        cx,
+                        |this, cx| this.dismiss_preview(cx),
+                    )),
+            )
+            .child(self.render_option_checkboxes(cx))
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme::SPACE_SM)
+                    .child(
+                        Button::new("retry-preview")
+                            .primary()
+                            .icon(IconName::RotateCcw)
+                            .label(retry_label)
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_preview(cx))),
+                    )
+                    .child(
+                        Button::new("add-anyway")
+                            .outline()
+                            .label(add_anyway_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_previewed_url(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_preview_panel(
+        &self,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = v_flex()
+            .w_full()
+            .px(theme::SPACE_LG)
+            .pt(theme::SPACE_SM)
+            .pb(theme::SPACE_MD)
+            .gap(theme::SPACE_SM)
+            .border_t_1()
+            .border_color(theme::border(theme));
+        match &self.preview {
+            PreviewState::Idle => panel.into_any_element(),
+            PreviewState::Loading { url, .. } => {
+                let loading_label = t!("preview.loading").to_string();
+                let close_label = t!("preview.dismiss").to_string();
+                panel
+                    .child(
+                        h_flex()
+                            .flex_row_dir(cx)
+                            .items_center()
+                            .gap(theme::SPACE_SM)
+                            .w_full()
+                            .child(Spinner::new().with_size(px(16.)).color(theme.primary))
+                            .child(
+                                theme::body(div().text_color(theme::text(theme)))
+                                    .child(loading_label),
+                            )
+                            .child(
+                                theme::caption(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme::text_muted(theme)),
+                                )
+                                .child(ltr_isolate(url)),
+                            )
+                            .child(Self::icon_action(
+                                "dismiss-preview".to_string(),
+                                IconName::X,
+                                close_label,
+                                cx,
+                                |this, cx| this.dismiss_preview(cx),
+                            )),
+                    )
+                    .into_any_element()
+            }
+            PreviewState::Ready {
+                url,
+                info,
+                thumbnail,
+                ..
+            } => self
+                .render_preview_ready(url, info, thumbnail.as_ref(), theme, cx)
+                .into_any_element(),
+            PreviewState::Failed { url, error, .. } => self
+                .render_preview_failed(url, *error, theme, cx)
+                .into_any_element(),
+        }
     }
 
     fn filter_button(
@@ -1467,6 +2140,23 @@ fn engine_icon(engine: jalb::core::EngineKind) -> IconName {
     }
 }
 
+/// Quality choices offered for a preview: best plus each distinct height found
+/// in the probed formats, highest first.
+fn quality_choices(info: &MediaInfo) -> Vec<QualityChoice> {
+    let mut heights: Vec<u32> = info
+        .formats
+        .iter()
+        .filter_map(|format| format.height)
+        .filter(|height| *height > 0)
+        .collect();
+    heights.sort_unstable_by(|a, b| b.cmp(a));
+    heights.dedup();
+    let mut choices = Vec::with_capacity(heights.len() + 1);
+    choices.push(QualityChoice::Best);
+    choices.extend(heights.into_iter().map(QualityChoice::Height));
+    choices
+}
+
 /// Translation key for an engine stage string.
 fn stage_key(stage: &str) -> &'static str {
     match stage {
@@ -1581,6 +2271,133 @@ fn task_details(task: &DownloadTask) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_choices_are_sorted_and_deduplicated() {
+        let info = MediaInfo {
+            formats: vec![
+                jalb::core::FormatInfo {
+                    id: "a".into(),
+                    label: "a".into(),
+                    height: Some(720),
+                    ext: None,
+                },
+                jalb::core::FormatInfo {
+                    id: "b".into(),
+                    label: "b".into(),
+                    height: Some(1080),
+                    ext: None,
+                },
+                jalb::core::FormatInfo {
+                    id: "c".into(),
+                    label: "c".into(),
+                    height: Some(720),
+                    ext: None,
+                },
+                jalb::core::FormatInfo {
+                    id: "d".into(),
+                    label: "d".into(),
+                    height: None,
+                    ext: None,
+                },
+                jalb::core::FormatInfo {
+                    id: "e".into(),
+                    label: "e".into(),
+                    height: Some(0),
+                    ext: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            quality_choices(&info),
+            vec![
+                QualityChoice::Best,
+                QualityChoice::Height(1080),
+                QualityChoice::Height(720),
+            ]
+        );
+        assert_eq!(
+            quality_choices(&MediaInfo::default()),
+            vec![QualityChoice::Best]
+        );
+    }
+
+    #[test]
+    fn add_options_convert_to_core_options() {
+        let options = AddOptions {
+            quality: Some(720),
+            audio_only: false,
+            subtitles: true,
+            playlist: true,
+        };
+        let core = options.to_core();
+        assert_eq!(core.quality.as_deref(), Some("720p"));
+        assert!(!core.audio_only);
+        assert!(core.subtitles);
+        assert!(core.playlist);
+        assert!(core.output_dir.is_none());
+        assert!(core.engine.is_none());
+
+        let audio = AddOptions {
+            quality: Some(1080),
+            audio_only: true,
+            ..AddOptions::default()
+        };
+        let core = audio.to_core();
+        assert!(core.audio_only);
+        assert!(core.quality.is_none());
+        assert_eq!(AddOptions::default().to_core(), Options::default());
+    }
+
+    #[test]
+    fn preview_state_ignores_stale_responses() {
+        let mut state = PreviewState::Idle;
+        assert_eq!(state.url(), None);
+        state.begin(1, "https://example.com/one".into());
+        assert!(state.is_loading_for("https://example.com/one"));
+        assert_eq!(state.loading_id(), Some(1));
+
+        // A response for another request id is ignored.
+        assert!(!state.apply_ready(2, MediaInfo::default(), None));
+        assert!(!state.apply_failed(2, ErrorCode::Network));
+        assert!(matches!(state, PreviewState::Loading { .. }));
+
+        let info = MediaInfo {
+            title: Some("One".into()),
+            ..Default::default()
+        };
+        assert!(state.apply_ready(1, info.clone(), None));
+        assert!(state.is_addable_for("https://example.com/one"));
+        assert!(!state.is_addable_for("https://example.com/two"));
+        assert_eq!(state.loading_id(), None);
+        match &state {
+            PreviewState::Ready {
+                request_id,
+                url,
+                info: got,
+                thumbnail,
+            } => {
+                assert_eq!(*request_id, 1);
+                assert_eq!(url, "https://example.com/one");
+                assert_eq!(got, &info);
+                assert!(thumbnail.is_none());
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        // Dismissing a finished preview does not need a cancellation.
+        assert_eq!(state.dismiss(), None);
+        assert_eq!(state, PreviewState::Idle);
+
+        state.begin(3, "https://example.com/three".into());
+        assert!(state.apply_failed(3, ErrorCode::Network));
+        assert!(state.is_addable_for("https://example.com/three"));
+        assert_eq!(state.dismiss(), None);
+        state.begin(4, "https://example.com/four".into());
+        assert_eq!(state.dismiss(), Some(4));
+        assert_eq!(state, PreviewState::Idle);
+    }
 
     #[test]
     fn bytes_and_eta_formatting() {

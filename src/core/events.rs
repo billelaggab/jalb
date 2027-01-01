@@ -1,4 +1,6 @@
-use crate::core::state::{Options, Progress, Status, Task, TaskError, TaskId};
+use std::path::PathBuf;
+
+use crate::core::state::{MediaInfo, Options, Progress, Status, Task, TaskError, TaskId};
 use crate::storage::Settings;
 
 /// User intentions sent from the UI to the download manager.
@@ -6,6 +8,10 @@ use crate::storage::Settings;
 pub enum Command {
     /// Create a task in `Queued`.
     Add { url: String, options: Options },
+    /// Read metadata for a URL before adding it.
+    Preview { request_id: u64, url: String },
+    /// Stop an in-flight preview request.
+    CancelPreview { request_id: u64 },
     /// Stop the task and keep partial files.
     Pause(TaskId),
     /// Return a paused task to `Queued`.
@@ -39,6 +45,14 @@ pub enum Event {
     Removed(TaskId),
     /// Settings were saved and applied.
     SettingsChanged(Settings),
+    /// Metadata for a preview request; `thumbnail` is a local cached image.
+    PreviewReady {
+        request_id: u64,
+        info: MediaInfo,
+        thumbnail: Option<PathBuf>,
+    },
+    /// Metadata lookup failed for a preview request.
+    PreviewFailed { request_id: u64, error: TaskError },
 }
 
 /// Name of the engine-independent event channel item.

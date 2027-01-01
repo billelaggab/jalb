@@ -5,18 +5,24 @@
 //! forwards [`Event`]s back to the UI. It never depends on GPUI.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::core::events::{
     Command, CommandReceiver, CommandSender, Event, EventReceiver, EventSender,
 };
-use crate::core::state::{ErrorCode, Progress, Status, Task, TaskError, TaskId, parse_http_url};
+use crate::core::state::{
+    ErrorCode, MediaInfo, Options, Progress, Status, Task, TaskError, TaskId, parse_http_url,
+};
 use crate::engines::{Engine, EngineEvent, EngineRegistry, select_engine};
 use crate::storage::{Database, Settings};
 
@@ -24,6 +30,12 @@ use crate::storage::{Database, Settings};
 const UI_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// Minimum time between progress writes to the database for one task.
 const DB_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+/// Network timeout for downloading a preview thumbnail.
+const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Largest preview thumbnail accepted, in bytes.
+const MAX_THUMBNAIL_BYTES: usize = 5 * 1024 * 1024;
+
+static PREVIEW_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Channels used to talk to a running manager.
 pub struct ManagerHandle {
@@ -48,6 +60,17 @@ pub fn spawn_manager(
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (worker_tx, worker_rx) = mpsc::unbounded_channel();
 
+    let preview_client = reqwest::Client::builder()
+        .user_agent(format!("Jalb/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(THUMBNAIL_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let preview_dir = std::env::temp_dir().join(format!(
+        "jalb-previews-{}-{}",
+        std::process::id(),
+        PREVIEW_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+
     let manager = Manager {
         db,
         settings: settings.normalized(),
@@ -60,6 +83,10 @@ pub fn spawn_manager(
         worker_rx,
         progress_emit: HashMap::new(),
         progress_persist: HashMap::new(),
+        preview_client,
+        preview_dir,
+        preview_cancel: None,
+        preview_thumbnail: None,
     };
 
     tokio::spawn(async move {
@@ -75,6 +102,10 @@ pub fn spawn_manager(
 enum WorkerMsg {
     Event(TaskId, EngineEvent),
     Finished(TaskId, Result<PathBuf, TaskError>),
+    Preview {
+        request_id: u64,
+        result: Result<(MediaInfo, Option<PathBuf>), TaskError>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +131,10 @@ struct Manager {
     worker_rx: mpsc::UnboundedReceiver<WorkerMsg>,
     progress_emit: HashMap<TaskId, Instant>,
     progress_persist: HashMap<TaskId, Instant>,
+    preview_client: reqwest::Client,
+    preview_dir: PathBuf,
+    preview_cancel: Option<(u64, CancellationToken)>,
+    preview_thumbnail: Option<PathBuf>,
 }
 
 impl Manager {
@@ -124,11 +159,18 @@ impl Manager {
             }
         }
 
-        // The UI side is gone: stop every running engine.
+        // The UI side is gone: stop every running engine and preview.
         let running: Vec<Running> = self.running.drain().map(|(_, run)| run).collect();
         for run in running {
             run.cancel.cancel();
         }
+        if let Some((_, cancel)) = self.preview_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(path) = self.preview_thumbnail.take() {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        let _ = tokio::fs::remove_dir_all(&self.preview_dir).await;
     }
 
     fn initialize(&mut self) {
@@ -185,12 +227,98 @@ impl Manager {
     async fn handle_command(&mut self, command: Command) {
         match command {
             Command::Add { url, options } => self.handle_add(url, options),
+            Command::Preview { request_id, url } => self.handle_preview(request_id, url),
+            Command::CancelPreview { request_id } => self.handle_cancel_preview(request_id),
             Command::Pause(id) => self.handle_pause(id),
             Command::Resume(id) => self.handle_resume(id),
             Command::Cancel(id) => self.handle_cancel(id).await,
             Command::Retry(id) => self.handle_retry(id),
             Command::Remove(id) => self.handle_remove(id),
             Command::UpdateSettings(settings) => self.handle_update_settings(settings),
+        }
+    }
+
+    fn handle_preview(&mut self, request_id: u64, url: String) {
+        self.cancel_active_preview();
+        self.discard_preview_thumbnail();
+        let trimmed = url.trim().to_string();
+        let parsed = match parse_http_url(&trimmed) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(request = request_id, "preview rejected: {err}");
+                self.emit(Event::PreviewFailed {
+                    request_id,
+                    error: err,
+                });
+                return;
+            }
+        };
+        let engine = self
+            .engines
+            .get(select_engine(&trimmed, &Options::default()));
+        let cancel = CancellationToken::new();
+        self.preview_cancel = Some((request_id, cancel.clone()));
+        let client = self.preview_client.clone();
+        let preview_dir = self.preview_dir.clone();
+        let worker_tx = self.worker_tx.clone();
+        tokio::spawn(async move {
+            let result = run_preview(engine, parsed, request_id, cancel, client, preview_dir).await;
+            let _ = worker_tx.send(WorkerMsg::Preview { request_id, result });
+        });
+    }
+
+    fn handle_cancel_preview(&mut self, request_id: u64) {
+        let active = matches!(&self.preview_cancel, Some((active, _)) if *active == request_id);
+        if !active {
+            return;
+        }
+        self.cancel_active_preview();
+        self.discard_preview_thumbnail();
+    }
+
+    /// Cancels the in-flight preview, if any, without emitting an event.
+    fn cancel_active_preview(&mut self) {
+        if let Some((_, cancel)) = self.preview_cancel.take() {
+            cancel.cancel();
+        }
+    }
+
+    /// Removes the last thumbnail cached for the UI.
+    fn discard_preview_thumbnail(&mut self) {
+        if let Some(path) = self.preview_thumbnail.take() {
+            tokio::spawn(async move {
+                let _ = tokio::fs::remove_file(path).await;
+            });
+        }
+    }
+
+    fn handle_preview_result(
+        &mut self,
+        request_id: u64,
+        result: Result<(MediaInfo, Option<PathBuf>), TaskError>,
+    ) {
+        let active = matches!(&self.preview_cancel, Some((active, _)) if *active == request_id);
+        if !active {
+            // A newer request superseded this one, or it was cancelled.
+            if let Ok((_, Some(path))) = result {
+                tokio::spawn(async move {
+                    let _ = tokio::fs::remove_file(path).await;
+                });
+            }
+            return;
+        }
+        self.preview_cancel = None;
+        match result {
+            Ok((info, thumbnail)) => {
+                self.discard_preview_thumbnail();
+                self.preview_thumbnail = thumbnail.clone();
+                self.emit(Event::PreviewReady {
+                    request_id,
+                    info,
+                    thumbnail,
+                });
+            }
+            Err(error) => self.emit(Event::PreviewFailed { request_id, error }),
         }
     }
 
@@ -404,6 +532,9 @@ impl Manager {
         match message {
             WorkerMsg::Event(id, event) => self.handle_engine_event(id, event),
             WorkerMsg::Finished(id, result) => self.handle_finished(id, result).await,
+            WorkerMsg::Preview { request_id, result } => {
+                self.handle_preview_result(request_id, result)
+            }
         }
     }
 
@@ -608,6 +739,162 @@ impl Manager {
     }
 }
 
+/// Probes a URL for preview metadata and downloads its thumbnail, if any, to a
+/// local cache file. A failed thumbnail download never fails the preview.
+async fn run_preview(
+    engine: Arc<dyn Engine>,
+    url: Url,
+    request_id: u64,
+    cancel: CancellationToken,
+    client: reqwest::Client,
+    preview_dir: PathBuf,
+) -> Result<(MediaInfo, Option<PathBuf>), TaskError> {
+    let info = engine.probe(&url, &cancel).await?;
+    if cancel.is_cancelled() {
+        return Err(TaskError::code(ErrorCode::Cancelled));
+    }
+    let thumbnail = match info.thumbnail.as_deref() {
+        Some(raw) => match parse_http_url(raw) {
+            Ok(thumbnail_url) => {
+                match download_thumbnail(&client, thumbnail_url, request_id, &cancel, &preview_dir)
+                    .await
+                {
+                    Ok(path) => Some(path),
+                    Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
+                    Err(err) => {
+                        debug!(
+                            request = request_id,
+                            "could not download preview thumbnail: {err}"
+                        );
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                debug!(request = request_id, "ignored invalid thumbnail URL: {err}");
+                None
+            }
+        },
+        None => None,
+    };
+    Ok((info, thumbnail))
+}
+
+/// Downloads a preview thumbnail into `dir` with strict size and type limits.
+async fn download_thumbnail(
+    client: &reqwest::Client,
+    url: Url,
+    request_id: u64,
+    cancel: &CancellationToken,
+    dir: &Path,
+) -> Result<PathBuf, TaskError> {
+    let send = client.get(url).send();
+    tokio::pin!(send);
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(TaskError::code(ErrorCode::Cancelled)),
+        result = &mut send => result.map_err(|err| {
+            TaskError::new(ErrorCode::Network, format!("thumbnail request failed: {err}"))
+        })?,
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return Err(TaskError::new(
+            ErrorCode::Network,
+            format!("thumbnail status {}", status.as_u16()),
+        ));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let extension = if content_type.starts_with("image/png") {
+        "png"
+    } else if content_type.starts_with("image/jpeg") {
+        "jpg"
+    } else if content_type.starts_with("image/webp") {
+        "webp"
+    } else if content_type.starts_with("image/gif") {
+        "gif"
+    } else {
+        return Err(TaskError::new(
+            ErrorCode::Unsupported,
+            "thumbnail response is not an image",
+        ));
+    };
+    if let Some(length) = response.content_length()
+        && length > MAX_THUMBNAIL_BYTES as u64
+    {
+        return Err(TaskError::new(
+            ErrorCode::Io,
+            "thumbnail exceeds size limit",
+        ));
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|err| TaskError::new(ErrorCode::Io, format!("create preview folder: {err}")))?;
+    let path = dir.join(format!("preview-{request_id}.{extension}"));
+    let mut file = tokio::fs::File::create(&path)
+        .await
+        .map_err(|err| TaskError::new(ErrorCode::Io, format!("create thumbnail: {err}")))?;
+    let mut stream = response.bytes_stream();
+    let mut total = 0usize;
+    let mut failed = None;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                failed = Some(TaskError::code(ErrorCode::Cancelled));
+                break;
+            }
+            chunk = stream.next() => chunk,
+        };
+        match next {
+            Some(Ok(chunk)) => {
+                total += chunk.len();
+                if total > MAX_THUMBNAIL_BYTES {
+                    failed = Some(TaskError::new(
+                        ErrorCode::Io,
+                        "thumbnail exceeds size limit",
+                    ));
+                    break;
+                }
+                if let Err(err) = file.write_all(&chunk).await {
+                    failed = Some(TaskError::new(
+                        ErrorCode::Io,
+                        format!("write thumbnail: {err}"),
+                    ));
+                    break;
+                }
+            }
+            Some(Err(err)) => {
+                failed = Some(TaskError::new(
+                    ErrorCode::Network,
+                    format!("thumbnail download failed: {err}"),
+                ));
+                break;
+            }
+            None => break,
+        }
+    }
+    if failed.is_none()
+        && let Err(err) = file.flush().await
+    {
+        failed = Some(TaskError::new(
+            ErrorCode::Io,
+            format!("write thumbnail: {err}"),
+        ));
+    }
+    drop(file);
+    if let Some(err) = failed {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(err);
+    }
+    Ok(path)
+}
+
 /// Runs one engine download and forwards its events and final result to the
 /// manager.
 async fn run_worker(
@@ -654,12 +941,20 @@ mod tests {
         Wait(oneshot::Receiver<Result<PathBuf, TaskError>>),
     }
 
+    enum FakeProbe {
+        Immediate(Result<MediaInfo, TaskError>),
+        Wait(oneshot::Receiver<Result<MediaInfo, TaskError>>),
+    }
+
     struct FakeEngine {
         plans: Mutex<VecDeque<FakePlan>>,
+        probes: Mutex<VecDeque<FakeProbe>>,
         started: AtomicUsize,
         active: AtomicUsize,
         max_active: AtomicUsize,
         cleaned: AtomicUsize,
+        probe_started: AtomicUsize,
+        probe_cancelled: AtomicUsize,
         last_output_dir: Mutex<Option<PathBuf>>,
     }
 
@@ -667,16 +962,23 @@ mod tests {
         fn new() -> Self {
             Self {
                 plans: Mutex::new(VecDeque::new()),
+                probes: Mutex::new(VecDeque::new()),
                 started: AtomicUsize::new(0),
                 active: AtomicUsize::new(0),
                 max_active: AtomicUsize::new(0),
                 cleaned: AtomicUsize::new(0),
+                probe_started: AtomicUsize::new(0),
+                probe_cancelled: AtomicUsize::new(0),
                 last_output_dir: Mutex::new(None),
             }
         }
 
         fn push(&self, plan: FakePlan) {
             self.plans.lock().expect("plans").push_back(plan);
+        }
+
+        fn push_probe(&self, probe: FakeProbe) {
+            self.probes.lock().expect("probes").push_back(probe);
         }
     }
 
@@ -689,9 +991,33 @@ mod tests {
         async fn probe(
             &self,
             _url: &url::Url,
-            _cancel: &CancellationToken,
+            cancel: &CancellationToken,
         ) -> Result<crate::core::state::MediaInfo, TaskError> {
-            Ok(Default::default())
+            self.probe_started.fetch_add(1, Ordering::SeqCst);
+            let plan = self
+                .probes
+                .lock()
+                .expect("probes")
+                .pop_front()
+                .unwrap_or_else(|| FakeProbe::Immediate(Ok(Default::default())));
+            match plan {
+                FakeProbe::Immediate(result) => {
+                    tokio::task::yield_now().await;
+                    result
+                }
+                FakeProbe::Wait(rx) => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            self.probe_cancelled.fetch_add(1, Ordering::SeqCst);
+                            Err(TaskError::code(ErrorCode::Cancelled))
+                        }
+                        result = rx => result.unwrap_or_else(|_| {
+                            Err(TaskError::new(ErrorCode::Unknown, "test channel closed"))
+                        }),
+                    }
+                }
+            }
         }
 
         async fn download(
@@ -1289,6 +1615,289 @@ mod tests {
             tasks[0].output_path.as_deref(),
             Some(completed_path.as_path())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preview_reports_media_info() {
+        let fake = Arc::new(FakeEngine::new());
+        let info = MediaInfo {
+            title: Some("Demo video".into()),
+            duration_secs: Some(125),
+            uploader: Some("Author".into()),
+            ..Default::default()
+        };
+        fake.push_probe(FakeProbe::Immediate(Ok(info.clone())));
+        let mut handle = spawn(&fake, test_settings(), None, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+
+        handle
+            .commands
+            .send(Command::Preview {
+                request_id: 7,
+                url: "https://example.com/watch?v=1".into(),
+            })
+            .expect("preview");
+        let event = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::PreviewReady { .. } | Event::PreviewFailed { .. })
+        })
+        .await;
+        assert_eq!(
+            event,
+            Event::PreviewReady {
+                request_id: 7,
+                info,
+                thumbnail: None,
+            }
+        );
+        assert_eq!(fake.probe_started.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_invalid_url_and_reports_engine_errors() {
+        let fake = Arc::new(FakeEngine::new());
+        let mut handle = spawn(&fake, test_settings(), None, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+
+        handle
+            .commands
+            .send(Command::Preview {
+                request_id: 1,
+                url: "file:///etc/passwd".into(),
+            })
+            .expect("preview invalid");
+        let failed = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::PreviewFailed { .. })
+        })
+        .await;
+        let Event::PreviewFailed { request_id, error } = failed else {
+            unreachable!()
+        };
+        assert_eq!(request_id, 1);
+        assert_eq!(error.code, ErrorCode::InvalidUrl);
+        assert_eq!(fake.probe_started.load(Ordering::SeqCst), 0);
+
+        fake.push_probe(FakeProbe::Immediate(Err(TaskError::new(
+            ErrorCode::Network,
+            "offline",
+        ))));
+        handle
+            .commands
+            .send(Command::Preview {
+                request_id: 2,
+                url: "https://example.com/watch?v=2".into(),
+            })
+            .expect("preview failing");
+        let failed = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::PreviewFailed { .. })
+        })
+        .await;
+        let Event::PreviewFailed { request_id, error } = failed else {
+            unreachable!()
+        };
+        assert_eq!(request_id, 2);
+        assert_eq!(error.code, ErrorCode::Network);
+    }
+
+    #[tokio::test]
+    async fn preview_cancel_and_supersede_ignore_stale_results() {
+        let fake = Arc::new(FakeEngine::new());
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, rx3) = oneshot::channel();
+        fake.push_probe(FakeProbe::Wait(rx1));
+        fake.push_probe(FakeProbe::Wait(rx2));
+        fake.push_probe(FakeProbe::Wait(rx3));
+        fake.push_probe(FakeProbe::Immediate(Ok(MediaInfo {
+            title: Some("fresh".into()),
+            ..Default::default()
+        })));
+        let mut handle = spawn(&fake, test_settings(), None, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+
+        // A cancelled request must not report a result.
+        handle
+            .commands
+            .send(Command::Preview {
+                request_id: 1,
+                url: "https://example.com/one".into(),
+            })
+            .expect("preview 1");
+        wait_until(|| fake.probe_started.load(Ordering::SeqCst) == 1).await;
+        handle
+            .commands
+            .send(Command::CancelPreview { request_id: 1 })
+            .expect("cancel preview");
+        wait_until(|| fake.probe_cancelled.load(Ordering::SeqCst) == 1).await;
+        let _ = tx1.send(Ok(MediaInfo {
+            title: Some("late".into()),
+            ..Default::default()
+        }));
+
+        // A manually completed request still reports normally.
+        let info2 = MediaInfo {
+            title: Some("second".into()),
+            ..Default::default()
+        };
+        handle
+            .commands
+            .send(Command::Preview {
+                request_id: 2,
+                url: "https://example.com/two".into(),
+            })
+            .expect("preview 2");
+        wait_until(|| fake.probe_started.load(Ordering::SeqCst) == 2).await;
+        let _ = tx2.send(Ok(info2.clone()));
+        let event = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::PreviewReady { .. } | Event::PreviewFailed { .. })
+        })
+        .await;
+        assert_eq!(
+            event,
+            Event::PreviewReady {
+                request_id: 2,
+                info: info2,
+                thumbnail: None,
+            }
+        );
+
+        // A newer request supersedes the running one.
+        handle
+            .commands
+            .send(Command::Preview {
+                request_id: 3,
+                url: "https://example.com/three".into(),
+            })
+            .expect("preview 3");
+        wait_until(|| fake.probe_started.load(Ordering::SeqCst) == 3).await;
+        handle
+            .commands
+            .send(Command::Preview {
+                request_id: 4,
+                url: "https://example.com/four".into(),
+            })
+            .expect("preview 4");
+        let event = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::PreviewReady { .. } | Event::PreviewFailed { .. })
+        })
+        .await;
+        let Event::PreviewReady {
+            request_id, info, ..
+        } = event
+        else {
+            panic!("expected PreviewReady, got {event:?}");
+        };
+        assert_eq!(request_id, 4);
+        assert_eq!(info.title.as_deref(), Some("fresh"));
+        wait_until(|| fake.probe_cancelled.load(Ordering::SeqCst) == 2).await;
+        let _ = tx3.send(Ok(MediaInfo {
+            title: Some("stale".into()),
+            ..Default::default()
+        }));
+    }
+
+    fn spawn_thumbnail_server() -> String {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, content_type, body, declared_len): (&str, &str, &[u8], usize) =
+                    match path {
+                        "/ok.png" => ("200 OK", "image/png", b"PNG!DATA", 8),
+                        "/page.html" => ("200 OK", "text/html", b"<html>", 6),
+                        "/big.png" => ("200 OK", "image/png", b"", MAX_THUMBNAIL_BYTES + 1),
+                        _ => ("404 Not Found", "text/plain", b"no", 2),
+                    };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn thumbnail_download_is_validated_and_preview_uses_it() {
+        let base = spawn_thumbnail_server();
+        let dir = temp_path("thumb");
+        let client = reqwest::Client::builder()
+            .timeout(THUMBNAIL_TIMEOUT)
+            .build()
+            .expect("client");
+        let cancel = CancellationToken::new();
+        let url = |path: &str| Url::parse(&format!("{base}{path}")).expect("url");
+
+        let ok = download_thumbnail(&client, url("/ok.png"), 1, &cancel, &dir)
+            .await
+            .expect("image preview");
+        assert_eq!(
+            ok.file_name().and_then(|name| name.to_str()),
+            Some("preview-1.png")
+        );
+        assert_eq!(std::fs::read(&ok).expect("read"), b"PNG!DATA");
+
+        let html = download_thumbnail(&client, url("/page.html"), 2, &cancel, &dir).await;
+        assert_eq!(html.expect_err("html").code, ErrorCode::Unsupported);
+
+        let big = download_thumbnail(&client, url("/big.png"), 3, &cancel, &dir).await;
+        assert_eq!(big.expect_err("big").code, ErrorCode::Io);
+
+        let missing = download_thumbnail(&client, url("/missing.png"), 4, &cancel, &dir).await;
+        assert_eq!(missing.expect_err("missing").code, ErrorCode::Network);
+
+        // End to end: a preview downloads its thumbnail to a local cache file.
+        let fake = Arc::new(FakeEngine::new());
+        let info = MediaInfo {
+            title: Some("With thumb".into()),
+            thumbnail: Some(format!("{base}/ok.png")),
+            ..Default::default()
+        };
+        fake.push_probe(FakeProbe::Immediate(Ok(info.clone())));
+        let mut handle = spawn(&fake, test_settings(), None, true);
+        wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
+        handle
+            .commands
+            .send(Command::Preview {
+                request_id: 9,
+                url: "https://example.com/watch?v=thumb".into(),
+            })
+            .expect("preview with thumb");
+        let event = wait_event(&mut handle.events, |ev| {
+            matches!(ev, Event::PreviewReady { .. } | Event::PreviewFailed { .. })
+        })
+        .await;
+        let Event::PreviewReady {
+            request_id,
+            info: got,
+            thumbnail,
+        } = event
+        else {
+            panic!("expected PreviewReady, got {event:?}");
+        };
+        assert_eq!(request_id, 9);
+        assert_eq!(got, info);
+        let thumbnail = thumbnail.expect("thumbnail cache path");
+        assert!(thumbnail.exists(), "thumbnail should be cached locally");
+        assert_eq!(std::fs::read(&thumbnail).expect("read"), b"PNG!DATA");
+        // Closing the UI channel cleans up cached preview files.
+        drop(handle.commands);
+        wait_until(|| !thumbnail.exists()).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

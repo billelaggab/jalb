@@ -3,6 +3,18 @@ app:
   tagline: Paste. Pick. Done.
 url:
   placeholder: Paste a video, image or file link
+preview:
+  loading: Fetching details…
+  download: Download
+  dismiss: Dismiss
+  add_anyway: Add anyway
+  quality: Quality
+  quality_best: Best available
+  uploader: "By %{name}"
+  duration: "Length %{duration}"
+  audio_only: Audio only
+  subtitles: Subtitles
+  playlist: Full playlist
 sidebar:
   title: Downloads
 action:

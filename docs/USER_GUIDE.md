@@ -2,12 +2,24 @@
 
 ## Download something
 1. Paste a link into the top field and press **Add** (or press Enter).
-2. Jalb picks an engine, adds the task to the list and starts downloading.
-3. Watch progress, speed and time left on the download card.
+2. Jalb fetches a preview of the link: title, uploader, duration, thumbnail
+   and the available qualities.
+3. Choose options: a video quality (or **Best available**), **Audio only**,
+   **Subtitles**, or **Full playlist**.
+4. Press **Download** (or press Enter with the same link) to add the task to
+   the list. Jalb picks an engine and starts downloading.
+5. Watch progress, speed and time left on the download card.
+
+If the link cannot be previewed, Jalb shows the error with **Retry** and
+**Add anyway** buttons; **Add anyway** downloads with the current options.
+**Dismiss** closes the preview. Starting another link replaces the preview.
 
 Video downloads prefer MP4 (H.264 video + AAC audio) for compatibility. If a
 site or requested quality has no MP4 streams, Jalb falls back to the best
 available format, which may be WebM. Audio-only downloads are converted to MP3.
+Subtitles are requested in English, Arabic and French when the site provides
+them. Playlists download in full only when **Full playlist** is enabled;
+otherwise only the single item is downloaded.
 
 URLs must be full `http` or `https` addresses. Invalid links show an error
 under the field and the text stays in place so you can fix it.

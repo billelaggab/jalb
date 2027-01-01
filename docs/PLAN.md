@@ -93,9 +93,11 @@ The user can override the engine.
 ## 6. User Interface
 
 - **Top bar:** URL field, add button, settings button.
+- **Preview panel:** title, uploader, duration, thumbnail, quality choices,
+  audio-only, subtitles, playlist and a download button; retry and add-anyway
+  when the lookup fails.
 - **Sidebar:** All, Active, Completed, Failed.
 - **List:** thumbnail, title, progress, speed, time remaining, controls.
-- **Add dialog:** quality, format, subtitles, destination folder.
 - **Settings:** language, concurrent downloads, speed limit, folder, theme,
   tool updates.
 
@@ -127,8 +129,8 @@ Visual rules are in [Brand Identity](BRAND.md).
 **Done when:** tasks are restored after a restart.
 
 ### Phase 3: Options
-- [ ] URL preview
-- [ ] Quality, audio, subtitles and playlists
+- [x] URL preview
+- [x] Quality, audio, subtitles and playlists
 - [x] Settings page with language selection
 
 ### Phase 4: Files and images

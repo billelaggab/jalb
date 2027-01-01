@@ -3,6 +3,18 @@ app:
   tagline: الصق، اختر، وانتهى.
 url:
   placeholder: الصق رابط فيديو أو صورة أو ملف
+preview:
+  loading: جلب التفاصيل…
+  download: تنزيل
+  dismiss: إخفاء
+  add_anyway: إضافة على أي حال
+  quality: الجودة
+  quality_best: أفضل جودة متاحة
+  uploader: "بواسطة %{name}"
+  duration: "المدة %{duration}"
+  audio_only: صوت فقط
+  subtitles: الترجمات
+  playlist: قائمة التشغيل كاملة
 sidebar:
   title: التنزيلات
 action:

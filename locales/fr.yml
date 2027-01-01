@@ -3,6 +3,18 @@ app:
   tagline: Collez. Choisissez. Terminé.
 url:
   placeholder: Collez un lien de vidéo, d'image ou de fichier
+preview:
+  loading: Récupération des détails…
+  download: Télécharger
+  dismiss: Ignorer
+  add_anyway: Ajouter quand même
+  quality: Qualité
+  quality_best: Meilleure disponible
+  uploader: "Par %{name}"
+  duration: "Durée %{duration}"
+  audio_only: Audio uniquement
+  subtitles: Sous-titres
+  playlist: Playlist complète
 sidebar:
   title: Téléchargements
 action:
