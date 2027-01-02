@@ -24,13 +24,23 @@ and this project follows [Semantic Versioning](https://semver.org/).
   stream when ranges or validators do not match
 - Process helpers that pass arguments as lists, use a job object / process
   group on cancellation and never go through a shell
+- In-app download and update of `yt-dlp` and `gallery-dl` from official
+  GitHub/Codeberg releases with streamed progress, SHA-256 verification,
+  atomic replacement that keeps the old binary on failure or cancel, release
+  metadata caching, automatic install of missing tools at startup, and manual
+  update, cancel and retry controls in settings; `ffmpeg` stays detected-only
+  and `deno` remains manual
+- `Command::UpdateTool`, `Command::CancelTool`, `Event::ToolsUpdated` and
+  `ToolState`/`ToolInfo`/`ToolStatus` in the internal API, plus
+  `ErrorCode::ToolUpdate` and `ErrorCode::ToolChecksum`
 - External tool detection (`yt-dlp`, `ffmpeg`, `gallery-dl`)
 - GPUI main window: top bar with URL input, URL validation errors, filter
   sidebar with counts, task cards with progress, details, status icon and
   label, per-task controls, empty states and a settings panel
 - Settings panel for language, theme, destination folder, concurrency, speed
-  limit and tool status; cancel confirmation when a partial file would be
-  deleted, direct cancel for queued tasks
+  limit and tool status with version, progress and install/update/cancel/retry
+  buttons; cancel confirmation when a partial file would be deleted, direct
+  cancel for queued tasks
 - **Browse folder** button in settings that opens the system folder picker to
   fill the downloads folder field before applying it
 - **Play video** and **Open folder** buttons on completed download cards

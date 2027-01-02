@@ -36,6 +36,8 @@ action:
   decrease: Diminuer
   confirm_cancel: Annuler et supprimer
   keep_download: Continuer le téléchargement
+  update_tool: Mettre à jour
+  install_tool: Installer
 filter:
   all: Tout
   active: En cours
@@ -97,6 +99,15 @@ settings:
   tools: Outils externes
   tool_found: Trouvé
   tool_missing: Manquant
+  tool_checking: Recherche de mises à jour
+  tool_downloading: Téléchargement
+  tool_verifying: Vérification du fichier
+  tool_up_to_date: À jour
+  tool_failed: Échec de la mise à jour
+  tool_version: "Version %{version}"
+  tool_progress: "%{done} sur %{total}"
+  tool_downloaded: "%{done} téléchargés"
+  tools_hint: yt-dlp et gallery-dl sont téléchargés depuis leurs versions officielles et vérifiés par SHA-256. ffmpeg est détecté sur votre système et doit être installé séparément.
 languages:
   en: English
   ar: العربية
@@ -107,6 +118,8 @@ error:
   site_refused: Le site a refusé le téléchargement. Le lien a peut-être expiré.
   unsupported: Ce lien n'est pas pris en charge.
   tool_missing: Un outil requis est manquant. Installez yt-dlp, ffmpeg ou gallery-dl et réessayez.
+  tool_update: Impossible de télécharger ou de mettre à jour l'outil. Vérifiez votre connexion et réessayez.
+  tool_checksum: L'outil téléchargé a échoué à la vérification de sécurité et n'a pas été installé.
   process_failed: Le téléchargement a échoué. Réessayez.
   io: Impossible d'enregistrer le fichier. Vérifiez le dossier et l'espace libre.
   database: Impossible de mettre à jour l'historique des téléchargements.

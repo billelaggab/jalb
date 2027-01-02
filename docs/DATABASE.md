@@ -8,7 +8,7 @@ Paths are resolved with the `directories` crate, never hard-coded.
 |---|---|
 | Database | Application data directory |
 | Settings (`config.toml`) | Application config directory |
-| Logs and tools | Application local data directory |
+| Logs, tools and tool release cache | Application local data directory (`tools/` and `tool-releases/`) |
 
 ## Schema
 

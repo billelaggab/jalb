@@ -1,9 +1,20 @@
-//! Helpers for locating external tools (`yt-dlp`, `ffmpeg`, `gallery-dl`).
+//! Helpers for locating and managing external tools
+//! (`yt-dlp`, `ffmpeg`, `gallery-dl`).
 
 use std::env;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::storage::AppPaths;
+
+pub mod update;
+
+pub use update::{
+    CachedRelease, ToolConfig, ToolDownloadProgress, ToolSources, detect_tool, detect_version,
+    download_and_install, fetch_latest_release, load_cached_release, normalize_version,
+    remote_is_newer,
+};
 
 /// Directory where Jalb looks for bundled or user-installed tools.
 pub fn local_tools_dir() -> PathBuf {
@@ -18,9 +29,16 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 /// Locates a program in the given directories first, then on `PATH`.
 /// On Windows the `PATHEXT` extensions are tried.
 pub fn find_program(name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let candidate_names = executable_names(name);
+    find_in_dirs(name, extra_dirs).or_else(|| {
+        let candidate_names = executable_names(name);
+        find_in_path(&candidate_names)
+    })
+}
 
-    for dir in extra_dirs {
+/// Locates a program only in the given directories, never on `PATH`.
+pub fn find_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let candidate_names = executable_names(name);
+    for dir in dirs {
         for candidate in &candidate_names {
             let path = dir.join(candidate);
             if is_executable_file(&path) {
@@ -28,9 +46,12 @@ pub fn find_program(name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
             }
         }
     }
+    None
+}
 
+fn find_in_path(candidate_names: &[String]) -> Option<PathBuf> {
     for dir in path_entries() {
-        for candidate in &candidate_names {
+        for candidate in candidate_names {
             let path = dir.join(candidate);
             if is_executable_file(&path) {
                 return Some(path);
@@ -207,21 +228,136 @@ fn executable_names(name: &str) -> Vec<String> {
     }
 }
 
-/// Which external tools were found on this machine.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// External tools known to Jalb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolKind {
+    YtDlp,
+    Ffmpeg,
+    GalleryDl,
+}
+
+impl ToolKind {
+    /// All tools shown in settings, in display order.
+    pub const ALL: [ToolKind; 3] = [ToolKind::YtDlp, ToolKind::Ffmpeg, ToolKind::GalleryDl];
+
+    /// Stable identifier used in cache files and logs.
+    pub fn id(self) -> &'static str {
+        match self {
+            ToolKind::YtDlp => "yt-dlp",
+            ToolKind::Ffmpeg => "ffmpeg",
+            ToolKind::GalleryDl => "gallery-dl",
+        }
+    }
+
+    /// File name inside the local tools directory for this platform.
+    pub fn binary_name(self) -> &'static str {
+        #[cfg(windows)]
+        {
+            match self {
+                ToolKind::YtDlp => "yt-dlp.exe",
+                ToolKind::Ffmpeg => "ffmpeg.exe",
+                ToolKind::GalleryDl => "gallery-dl.exe",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match self {
+                ToolKind::YtDlp => "yt-dlp",
+                ToolKind::Ffmpeg => "ffmpeg",
+                ToolKind::GalleryDl => "gallery-dl",
+            }
+        }
+    }
+
+    /// Whether Jalb downloads and updates this tool itself.
+    pub fn is_managed(self) -> bool {
+        matches!(self, ToolKind::YtDlp | ToolKind::GalleryDl)
+    }
+}
+
+/// State of one external tool as reported by the manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolState {
+    /// Detection has not finished yet.
+    Detecting,
+    /// The tool was not found.
+    Missing,
+    /// The tool is available.
+    Ready,
+    /// A check found no newer official release.
+    UpToDate,
+    /// Release metadata is being fetched.
+    Checking,
+    /// The official asset is being downloaded.
+    Downloading {
+        done_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    /// The downloaded file is being hashed before installation.
+    Verifying,
+    /// The last install or update failed; a previous version, if any, is kept.
+    Failed(crate::core::state::TaskError),
+}
+
+/// Everything the UI shows about one tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolInfo {
+    pub kind: ToolKind,
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+    pub state: ToolState,
+}
+
+impl ToolInfo {
+    pub fn detecting(kind: ToolKind) -> Self {
+        Self {
+            kind,
+            path: None,
+            version: None,
+            state: ToolState::Detecting,
+        }
+    }
+}
+
+/// Snapshot of all external tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolStatus {
-    pub yt_dlp: Option<PathBuf>,
-    pub ffmpeg: Option<PathBuf>,
-    pub gallery_dl: Option<PathBuf>,
+    pub yt_dlp: ToolInfo,
+    pub ffmpeg: ToolInfo,
+    pub gallery_dl: ToolInfo,
+}
+
+impl Default for ToolStatus {
+    fn default() -> Self {
+        Self {
+            yt_dlp: ToolInfo::detecting(ToolKind::YtDlp),
+            ffmpeg: ToolInfo::detecting(ToolKind::Ffmpeg),
+            gallery_dl: ToolInfo::detecting(ToolKind::GalleryDl),
+        }
+    }
 }
 
 impl ToolStatus {
-    pub fn detect() -> Self {
-        Self {
-            yt_dlp: find_tool("yt-dlp"),
-            ffmpeg: find_tool("ffmpeg"),
-            gallery_dl: find_tool("gallery-dl"),
+    pub fn get(&self, kind: ToolKind) -> &ToolInfo {
+        match kind {
+            ToolKind::YtDlp => &self.yt_dlp,
+            ToolKind::Ffmpeg => &self.ffmpeg,
+            ToolKind::GalleryDl => &self.gallery_dl,
         }
+    }
+
+    pub fn get_mut(&mut self, kind: ToolKind) -> &mut ToolInfo {
+        match kind {
+            ToolKind::YtDlp => &mut self.yt_dlp,
+            ToolKind::Ffmpeg => &mut self.ffmpeg,
+            ToolKind::GalleryDl => &mut self.gallery_dl,
+        }
+    }
+
+    pub fn set(&mut self, info: ToolInfo) {
+        let kind = info.kind;
+        *self.get_mut(kind) = info;
     }
 }
 

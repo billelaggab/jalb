@@ -28,8 +28,14 @@ size, content-type and status limits, local caching and cleanup. HTTP engine
 tests cover single-stream resume and parallel segments: full-file assembly,
 resume from saved per-segment positions, fallback to one stream when the server
 ignores `Range`, restart when a segment reply has a different validator, and
-keeping segment state on cancel until cleanup removes it. GPUI views are
-verified by `cargo check`/`clippy` and by manual runs.
+keeping segment state on cancel until cleanup removes it. Tool management tests
+use a local HTTP server and never touch real tools or the network: they cover
+official asset selection, version comparison, checksum parsing, release
+caching and URL/redirect allowlists; successful install and replacement; wrong
+hash keeping the old binary and deleting the temporary file; cancellation
+during download; automatic install of missing tools at startup; manual update
+replacement; per-tool failure while the other succeeds; and error state with
+retry. GPUI views are verified by `cargo check`/`clippy` and by manual runs.
 
 ## Arabic and RTL check
 
@@ -51,4 +57,6 @@ and confirm:
 - App is killed, then restarted
 - Cancel during `ffmpeg` merging leaves no process running
 - Disk is full
+- Tool download is cancelled or fails its SHA-256 check; the previous binary
+  still works and no temporary file remains
 - File names with Arabic text, very long names, reserved characters

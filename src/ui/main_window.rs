@@ -27,7 +27,7 @@ use jalb::core::{
     Task as DownloadTask, TaskId, parse_http_url,
 };
 use jalb::storage::{MAX_CONCURRENT_LIMIT, SUPPORTED_LANGUAGES, SUPPORTED_THEMES, Settings};
-use jalb::tools::ToolStatus;
+use jalb::tools::{ToolInfo, ToolKind, ToolState, ToolStatus};
 
 use super::theme;
 
@@ -378,7 +378,7 @@ impl MainWindow {
             folder_input,
             speed_input,
             speed_error: false,
-            tools: ToolStatus::detect(),
+            tools: ToolStatus::default(),
             _subscriptions: subscriptions,
             _event_task: event_task,
         }
@@ -429,6 +429,9 @@ impl MainWindow {
             }
             Event::PreviewFailed { request_id, error } => {
                 self.preview.apply_failed(request_id, error.code);
+            }
+            Event::ToolsUpdated(tools) => {
+                self.tools = tools;
             }
         }
     }
@@ -776,48 +779,188 @@ impl MainWindow {
     }
 
     fn tool_row(
-        name: &'static str,
-        found: bool,
+        &self,
+        info: &ToolInfo,
         theme: &gpui_component::theme::Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (icon, label, color) = if found {
-            (
-                IconName::CircleCheck,
-                t!("settings.tool_found").to_string(),
-                theme.success,
-            )
-        } else {
-            (
+        let kind = info.kind;
+        let name = kind.id();
+        let busy = matches!(
+            info.state,
+            ToolState::Checking | ToolState::Downloading { .. } | ToolState::Verifying
+        );
+        let (icon, label, color) = match &info.state {
+            ToolState::Detecting | ToolState::Checking => (
+                IconName::ArrowDownToLine,
+                t!("settings.tool_checking").to_string(),
+                theme::text_muted(theme),
+            ),
+            ToolState::Missing => (
                 IconName::CircleAlert,
                 t!("settings.tool_missing").to_string(),
                 theme::error(theme),
-            )
+            ),
+            ToolState::Ready => (
+                IconName::CircleCheck,
+                t!("settings.tool_found").to_string(),
+                theme.success,
+            ),
+            ToolState::UpToDate => (
+                IconName::CircleCheck,
+                t!("settings.tool_up_to_date").to_string(),
+                theme.success,
+            ),
+            ToolState::Downloading { .. } => (
+                IconName::ArrowDownToLine,
+                t!("settings.tool_downloading").to_string(),
+                theme::text_muted(theme),
+            ),
+            ToolState::Verifying => (
+                IconName::CircleCheck,
+                t!("settings.tool_verifying").to_string(),
+                theme::text_muted(theme),
+            ),
+            ToolState::Failed(_) => (
+                IconName::CircleAlert,
+                t!("settings.tool_failed").to_string(),
+                theme::error(theme),
+            ),
         };
-        h_flex()
-            .flex_row_dir(cx)
-            .items_center()
-            .justify_between()
-            .w_full()
-            .gap(theme::SPACE_SM)
-            .child(
-                theme::body(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_color(theme::text(theme)),
+
+        let version = info
+            .version
+            .as_ref()
+            .map(|version| t!("settings.tool_version", version = version.as_str()).to_string());
+
+        let action = if !kind.is_managed() {
+            None
+        } else if busy {
+            Some((
+                format!("cancel-tool-{}", kind.id()),
+                t!("action.cancel").to_string(),
+                Command::CancelTool(kind),
+            ))
+        } else {
+            let label_key = match info.state {
+                ToolState::Missing => "action.install_tool",
+                ToolState::Failed(_) => "action.retry",
+                _ => "action.update_tool",
+            };
+            Some((
+                format!("update-tool-{}", kind.id()),
+                t!(label_key).to_string(),
+                Command::UpdateTool(kind),
+            ))
+        };
+        let action = action.map(|(id, label, command)| {
+            Button::new(SharedString::from(id))
+                .outline()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    let _ = this.commands.send(command.clone());
+                }))
+        });
+
+        let progress = match &info.state {
+            ToolState::Downloading {
+                done_bytes,
+                total_bytes,
+            } => {
+                let percent = total_bytes
+                    .filter(|total| *total > 0)
+                    .map(|total| (*done_bytes as f32 / total as f32 * 100.0).clamp(0.0, 100.0));
+                let text = match total_bytes {
+                    Some(total) if *total > 0 => t!(
+                        "settings.tool_progress",
+                        done = format_bytes(*done_bytes),
+                        total = format_bytes(*total)
+                    ),
+                    _ => t!("settings.tool_downloaded", done = format_bytes(*done_bytes)),
+                }
+                .to_string();
+                Some(
+                    v_flex()
+                        .w_full()
+                        .gap(theme::SPACE_XS)
+                        .child(
+                            Progress::new(SharedString::from(format!(
+                                "tool-progress-{}",
+                                kind.id()
+                            )))
+                            .value(percent.unwrap_or(0.0))
+                            .loading(percent.is_none())
+                            .h(theme::PROGRESS_HEIGHT)
+                            .w_full()
+                            .accessibility_label(text.clone()),
+                        )
+                        .child(
+                            theme::caption(div().text_color(theme::text_muted(theme))).child(text),
+                        ),
                 )
-                .child(name),
-            )
+            }
+            _ => None,
+        };
+        let failure = match &info.state {
+            ToolState::Failed(error) => Some(t!(error.code.message_key()).to_string()),
+            _ => None,
+        };
+
+        v_flex()
+            .w_full()
+            .gap(theme::SPACE_XS)
             .child(
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(theme::SPACE_XS)
-                    .child(Icon::new(icon).with_size(px(16.)).text_color(color))
+                    .justify_between()
+                    .w_full()
+                    .gap(theme::SPACE_SM)
                     .child(
-                        theme::caption(div().text_color(color).whitespace_nowrap()).child(label),
+                        v_flex()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                theme::body(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme::text(theme)),
+                                )
+                                .child(name),
+                            )
+                            .when_some(version, |this, version| {
+                                this.child(
+                                    theme::caption(div().text_color(theme::text_muted(theme)))
+                                        .child(version),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_row_dir(cx)
+                            .items_center()
+                            .gap(theme::SPACE_SM)
+                            .child(
+                                h_flex()
+                                    .flex_row_dir(cx)
+                                    .items_center()
+                                    .gap(theme::SPACE_XS)
+                                    .child(Icon::new(icon).with_size(px(16.)).text_color(color))
+                                    .child(
+                                        theme::caption(div().text_color(color).whitespace_nowrap())
+                                            .child(label),
+                                    ),
+                            )
+                            .when_some(action, |this, action| this.child(action)),
                     ),
             )
+            .when_some(progress, |this, progress| this.child(progress))
+            .when_some(failure, |this, message| {
+                this.child(
+                    theme::caption(div().whitespace_normal().text_color(theme::error(theme)))
+                        .child(message),
+                )
+            })
     }
 
     fn render_top_bar(
@@ -2003,30 +2146,25 @@ impl MainWindow {
 
         let tools_box = v_flex()
             .w_full()
-            .gap(theme::SPACE_SM)
+            .gap(theme::SPACE_MD)
             .p(theme::SPACE_MD)
             .rounded(theme::RADIUS_MD)
             .bg(theme::surface(theme))
             .border_1()
             .border_color(theme::border(theme))
-            .child(Self::tool_row(
-                "yt-dlp",
-                self.tools.yt_dlp.is_some(),
-                theme,
-                cx,
-            ))
-            .child(Self::tool_row(
-                "ffmpeg",
-                self.tools.ffmpeg.is_some(),
-                theme,
-                cx,
-            ))
-            .child(Self::tool_row(
-                "gallery-dl",
-                self.tools.gallery_dl.is_some(),
-                theme,
-                cx,
-            ));
+            .children(
+                ToolKind::ALL
+                    .into_iter()
+                    .map(|kind| self.tool_row(self.tools.get(kind), theme, cx)),
+            )
+            .child(
+                theme::caption(
+                    div()
+                        .whitespace_normal()
+                        .text_color(theme::text_muted(theme)),
+                )
+                .child(t!("settings.tools_hint").to_string()),
+            );
 
         let content = v_flex()
             .w_full()

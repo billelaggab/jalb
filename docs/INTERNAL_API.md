@@ -17,6 +17,8 @@ intentions and updates its state from events, never optimistically.
 | `Retry(id)` | Return a failed task to `Queued` |
 | `Remove(id)` | Remove a finished task from history, keep the file |
 | `UpdateSettings(settings)` | Normalize, save and apply settings, then emit `SettingsChanged` |
+| `UpdateTool(tool)` | Fetch fresh official release metadata and install or update a managed tool |
+| `CancelTool(tool)` | Stop an in-flight tool update and delete its temporary file |
 
 `Remove` is only accepted for finished tasks (`Completed`, `Failed`,
 `Cancelled`) that are no longer stopping and are so far kept on disk. It never
@@ -39,6 +41,24 @@ themes, saves `config.toml` when a config path is configured, applies the new
 speed limit and concurrency limit, and dispatches queued work when more slots
 are available.
 
+Tool management covers `yt-dlp` and `gallery-dl`; `ffmpeg` stays detected-only
+from the tools folder and `PATH`, and `deno` is still manual. At startup the
+manager detects all three tools in a worker (running `--version` without a
+shell for managed tools) and emits `ToolsUpdated`. When a managed tool is
+missing, automatic install starts if enabled: it uses a validated cached
+release or fetches the latest official metadata. `UpdateTool` always fetches
+fresh metadata, compares the numeric version with the installed one, and
+reports `UpToDate` when no newer release exists. Release metadata comes only
+from `api.github.com/repos/yt-dlp/yt-dlp/releases/latest` and
+`codeberg.org/api/v1/repos/mikf/gallery-dl/releases/latest`; every URL,
+redirect and asset name is checked against an official host allowlist over
+HTTPS. The asset is streamed to a temporary file in the tools folder (capped at
+256 MiB), verified against the release SHA-256 digest or checksum file, and
+atomically replaces the installed binary only after verification. Failures and
+cancellation delete the temporary file and keep the previous binary intact.
+One update per tool runs at a time; both managed tools may run concurrently.
+Shutdown cancels all in-flight updates.
+
 ## Events (Manager → UI)
 
 | Event | Meaning |
@@ -53,11 +73,12 @@ are available.
 | `SettingsChanged(settings)` | Settings were saved and applied |
 | `PreviewReady { request_id, info, thumbnail }` | Preview metadata; `thumbnail` is a local cached image path, if any |
 | `PreviewFailed { request_id, error }` | Preview lookup failed with a code and details |
+| `ToolsUpdated(status)` | Detection or update state of `yt-dlp`, `ffmpeg` and `gallery-dl` |
 
 The UI translates error codes with `ErrorCode::message_key()`. Error codes are
 `invalid_url`, `network`, `site_refused`, `unsupported`, `tool_missing`,
-`process_failed`, `io`, `database`, `cancelled` and `unknown`. Raw details go to
-the log.
+`tool_update`, `tool_checksum`, `process_failed`, `io`, `database`,
+`cancelled` and `unknown`. Raw details go to the log.
 
 ## State transitions
 
@@ -97,6 +118,11 @@ Invalid commands are ignored and logged.
 - The core emits codes and data, never translated text. URLs, paths and file
   names are treated as untrusted display data and rendered LTR inside RTL
   layouts.
+- External tool rows show name, version when known, an icon with translated
+  state label, download progress while downloading, and translated error text
+  when failed. Buttons send `UpdateTool` (**Install**, **Update**, **Try
+  again**) or `CancelTool` (**Cancel**); the UI never downloads or hashes files
+  itself.
 
 ## Adding an engine
 

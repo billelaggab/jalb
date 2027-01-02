@@ -139,7 +139,8 @@ Visual rules are in [Brand Identity](BRAND.md).
 - [x] Parallel segmented downloading
 
 ### Phase 5: Release
-- [ ] Tool download and update with SHA-256 verification
+- [x] Tool download and update with SHA-256 verification (`yt-dlp` and
+  `gallery-dl`; `ffmpeg` stays detected and `deno` remains manual)
 - [ ] Installers for each platform
 - [ ] Test on clean machines
 

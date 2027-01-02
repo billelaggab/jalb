@@ -58,10 +58,16 @@ Open the settings button in the top bar to change:
 - **Concurrent downloads:** from 1 to 16 at the same time.
 - **Speed limit:** in KiB/s, or empty for no limit.
 - **External tools:** shows whether `yt-dlp`, `ffmpeg` and `gallery-dl` were
-  found on `PATH` or in the local tools folder. On Windows the machine and
-  user `Path` entries from the registry are used as well, so a new terminal
-  is not required after adding a folder to `PATH`.
+  found on `PATH` or in the local tools folder, with the version when known.
+  On Windows the machine and user `Path` entries from the registry are used as
+  well, so a new terminal is not required after adding a folder to `PATH`.
   Tools can also be placed in `%LOCALAPPDATA%\jalb\Jalb\tools`.
+  `yt-dlp` and `gallery-dl` are downloaded automatically when missing, from
+  their official GitHub and Codeberg releases. Every download is checked with
+  SHA-256 before it is installed; if a check or download fails, the previous
+  version stays in place and the row shows **Try again**. Use **Update** to
+  check for a newer release, and **Cancel** to stop a download in progress.
+  `ffmpeg` is detected only and must be installed separately.
 
 ## Legal use
 Download only content you own or have permission to download.

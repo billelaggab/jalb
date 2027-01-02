@@ -19,7 +19,9 @@ Implemented:
 - Pause, resume, cancel, retry and remove from history
 - Persistent download history in SQLite, restored on startup
 - Settings for language, theme (light, dark, system), destination folder,
-  concurrency and speed limit, plus a check for external tools
+  concurrency and speed limit, plus external tool status and updates
+- Automatic verified download and in-app update of `yt-dlp` and `gallery-dl`
+  from official releases with SHA-256 checks
 - URL preview with title, uploader, duration, thumbnail and available
   qualities
 - Audio-only mode, subtitles and playlists in the UI
@@ -29,14 +31,16 @@ Implemented:
 Planned:
 
 - Searchable download history
-- In-app tool download and update with SHA-256 verification
 
 ## Requirements
 
 - A recent stable [Rust](https://rustup.rs) toolchain
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org)
-- [deno](https://deno.com) for full YouTube support
-- [gallery-dl](https://github.com/mikf/gallery-dl) for image galleries
+- [ffmpeg](https://ffmpeg.org) installed separately and available on `PATH`
+  (or in the local tools folder)
+- [deno](https://deno.com) for full YouTube support (manual)
+- `yt-dlp` and [gallery-dl](https://github.com/mikf/gallery-dl) are downloaded
+  and updated by Jalb from their official releases; existing installs on
+  `PATH` are also detected
 
 See [Development Setup](docs/SETUP.md) for platform-specific instructions.
 
@@ -69,7 +73,7 @@ jalb/
     |-- core/      # Download manager, tasks, events
     |-- engines/   # yt-dlp, HTTP, gallery-dl, ffmpeg, process helpers
     |-- storage/   # Database and settings
-    |-- tools/     # External tool detection
+    |-- tools/     # External tool detection and verified updates
 ```
 
 ## Documentation

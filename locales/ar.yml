@@ -36,6 +36,8 @@ action:
   decrease: إنقاص
   confirm_cancel: إلغاء وحذف
   keep_download: متابعة التنزيل
+  update_tool: تحديث
+  install_tool: تثبيت
 filter:
   all: الكل
   active: نشطة
@@ -97,6 +99,15 @@ settings:
   tools: الأدوات الخارجية
   tool_found: متوفر
   tool_missing: غير متوفر
+  tool_checking: جارٍ التحقق من التحديثات
+  tool_downloading: جارٍ التنزيل
+  tool_verifying: جارٍ التحقق من الملف
+  tool_up_to_date: محدّث
+  tool_failed: فشل التحديث
+  tool_version: "الإصدار %{version}"
+  tool_progress: "تم %{done} من %{total}"
+  tool_downloaded: "تم تنزيل %{done}"
+  tools_hint: يُنزَّل yt-dlp وgallery-dl من إصداراتهما الرسمية ويُتحقق منهما عبر SHA-256. أما ffmpeg فيُكتشف من نظامك ويجب تثبيته بنفسك.
 languages:
   en: English
   ar: العربية
@@ -107,6 +118,8 @@ error:
   site_refused: رفض الموقع التنزيل. قد يكون الرابط قد انتهت صلاحيته.
   unsupported: هذا الرابط غير مدعوم.
   tool_missing: هناك أداة مطلوبة غير متوفرة. ثبّت yt-dlp أو ffmpeg أو gallery-dl وحاول مرة أخرى.
+  tool_update: تعذر تنزيل الأداة أو تحديثها. تحقق من اتصالك وحاول مرة أخرى.
+  tool_checksum: فشلت الأداة المنزَّلة في فحص الأمان ولم تُثبَّت.
   process_failed: فشل التنزيل. حاول مرة أخرى.
   io: تعذر حفظ الملف. تحقق من المجلد والمساحة المتاحة.
   database: تعذر تحديث سجل التنزيلات.

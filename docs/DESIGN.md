@@ -138,8 +138,14 @@ sidecar for parallel downloads.
 
 URLs and site metadata are untrusted. Arguments are passed without a shell, with
 `--` before the URL. File names are sanitized and existing files are not
-overwritten without permission. Downloaded tools come from official sources and
-are checked with SHA-256. Cookies and tokens are never logged.
+overwritten without permission. Downloading and updating `yt-dlp` and
+`gallery-dl` is done in the manager: release metadata and assets come only from
+official GitHub and Codeberg endpoints over HTTPS, redirects are checked
+against the same host allowlist, and the SHA-256 digest from the official
+release is verified before the binary atomically replaces the old version.
+Failed or cancelled downloads leave the previous binary intact and remove the
+temporary file. `ffmpeg` is detected from the tools folder or `PATH` and must
+be installed separately. Cookies and tokens are never logged.
 
 ## 9. Error Handling
 

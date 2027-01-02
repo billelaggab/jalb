@@ -22,8 +22,11 @@ for the GPUI version you use.
 
 ## 3. External tools
 
-Install `yt-dlp`, `ffmpeg`, `deno` and `gallery-dl`, and make sure they are in
-your `PATH`.
+Jalb downloads and updates `yt-dlp` and `gallery-dl` itself into its local
+tools folder, verifying official release SHA-256 checksums. For development you
+can still install them manually and put them in your `PATH`. Install `ffmpeg`
+(on `PATH`, or in the local tools folder) and, for full YouTube support,
+`deno` manually; those two are only detected.
 
 ## 4. Run
 

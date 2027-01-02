@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::core::state::{MediaInfo, Options, Progress, Status, Task, TaskError, TaskId};
 use crate::storage::Settings;
+use crate::tools::{ToolKind, ToolStatus};
 
 /// User intentions sent from the UI to the download manager.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +25,10 @@ pub enum Command {
     Remove(TaskId),
     /// Replace the user settings; the manager persists them.
     UpdateSettings(Settings),
+    /// Check for and install or update a managed tool.
+    UpdateTool(ToolKind),
+    /// Stop an in-flight tool update.
+    CancelTool(ToolKind),
 }
 
 /// State changes sent from the download manager to the UI.
@@ -53,6 +58,8 @@ pub enum Event {
     },
     /// Metadata lookup failed for a preview request.
     PreviewFailed { request_id: u64, error: TaskError },
+    /// Detection or update state of the external tools.
+    ToolsUpdated(ToolStatus),
 }
 
 /// Name of the engine-independent event channel item.

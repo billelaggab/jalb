@@ -24,7 +24,9 @@ use crate::core::state::{
     ErrorCode, MediaInfo, Options, Progress, Status, Task, TaskError, TaskId, parse_http_url,
 };
 use crate::engines::{Engine, EngineEvent, EngineRegistry, select_engine};
-use crate::storage::{Database, Settings};
+use crate::storage::{AppPaths, Database, Settings};
+use crate::tools::update::{self, ToolConfig, ToolDownloadProgress, load_cached_release};
+use crate::tools::{ToolKind, ToolState, ToolStatus};
 
 /// Minimum time between progress events sent to the UI for one task.
 const UI_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -39,9 +41,9 @@ static PREVIEW_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Channels used to talk to a running manager.
 pub struct ManagerHandle {
-    /// UI → manager commands.
+    /// UI â†’ manager commands.
     pub commands: CommandSender,
-    /// Manager → UI events.
+    /// Manager â†’ UI events.
     pub events: EventReceiver,
 }
 
@@ -55,6 +57,22 @@ pub fn spawn_manager(
     config_path: Option<PathBuf>,
     engines: Arc<EngineRegistry>,
     auto_start: bool,
+) -> ManagerHandle {
+    let tool_config = ToolConfig::production(&AppPaths::resolve());
+    spawn_manager_with_tools(db, settings, config_path, engines, auto_start, tool_config)
+}
+
+/// Starts the manager with an explicit tool configuration.
+///
+/// Production uses [`spawn_manager`]; tests pass isolated tool folders and
+/// local release endpoints through this function.
+pub fn spawn_manager_with_tools(
+    db: Database,
+    settings: Settings,
+    config_path: Option<PathBuf>,
+    engines: Arc<EngineRegistry>,
+    auto_start: bool,
+    tool_config: ToolConfig,
 ) -> ManagerHandle {
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -87,6 +105,9 @@ pub fn spawn_manager(
         preview_dir,
         preview_cancel: None,
         preview_thumbnail: None,
+        tool_config,
+        tool_status: ToolStatus::default(),
+        tool_jobs: HashMap::new(),
     };
 
     tokio::spawn(async move {
@@ -106,6 +127,25 @@ enum WorkerMsg {
         request_id: u64,
         result: Result<(MediaInfo, Option<PathBuf>), TaskError>,
     },
+    ToolDetected {
+        tool: ToolKind,
+        path: Option<PathBuf>,
+        version: Option<String>,
+    },
+    ToolState {
+        tool: ToolKind,
+        state: ToolState,
+    },
+    ToolFinished {
+        tool: ToolKind,
+        result: Result<ToolJobOutcome, TaskError>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolJobOutcome {
+    Installed { path: PathBuf, version: String },
+    UpToDate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +175,9 @@ struct Manager {
     preview_dir: PathBuf,
     preview_cancel: Option<(u64, CancellationToken)>,
     preview_thumbnail: Option<PathBuf>,
+    tool_config: ToolConfig,
+    tool_status: ToolStatus,
+    tool_jobs: HashMap<ToolKind, CancellationToken>,
 }
 
 impl Manager {
@@ -170,6 +213,9 @@ impl Manager {
         if let Some(path) = self.preview_thumbnail.take() {
             let _ = tokio::fs::remove_file(&path).await;
         }
+        for (_, cancel) in self.tool_jobs.drain() {
+            cancel.cancel();
+        }
         let _ = tokio::fs::remove_dir_all(&self.preview_dir).await;
     }
 
@@ -186,6 +232,23 @@ impl Manager {
         let mut snapshot: Vec<Task> = self.tasks.values().cloned().collect();
         snapshot.sort_by_key(|task| (task.created_at, task.id));
         self.emit(Event::Snapshot(snapshot));
+        self.emit(Event::ToolsUpdated(self.tool_status.clone()));
+        self.start_tool_detection();
+    }
+
+    fn start_tool_detection(&self) {
+        for tool in ToolKind::ALL {
+            let config = self.tool_config.clone();
+            let worker_tx = self.worker_tx.clone();
+            tokio::spawn(async move {
+                let info = update::detect_tool(&config, tool).await;
+                let _ = worker_tx.send(WorkerMsg::ToolDetected {
+                    tool,
+                    path: info.path,
+                    version: info.version,
+                });
+            });
+        }
     }
 
     fn emit(&self, event: Event) {
@@ -235,6 +298,8 @@ impl Manager {
             Command::Retry(id) => self.handle_retry(id),
             Command::Remove(id) => self.handle_remove(id),
             Command::UpdateSettings(settings) => self.handle_update_settings(settings),
+            Command::UpdateTool(tool) => self.handle_update_tool(tool),
+            Command::CancelTool(tool) => self.handle_cancel_tool(tool),
         }
     }
 
@@ -482,6 +547,106 @@ impl Manager {
         self.dispatch_queued();
     }
 
+    fn handle_update_tool(&mut self, tool: ToolKind) {
+        if !tool.is_managed() {
+            warn!(tool = tool.id(), "ignored UpdateTool for unmanaged tool");
+            return;
+        }
+        if self.tool_jobs.contains_key(&tool) {
+            return;
+        }
+        self.start_tool_job(tool, false);
+    }
+
+    fn handle_cancel_tool(&mut self, tool: ToolKind) {
+        if let Some(cancel) = self.tool_jobs.get(&tool) {
+            cancel.cancel();
+        }
+    }
+
+    fn start_tool_job(&mut self, tool: ToolKind, prefer_cache: bool) {
+        let cancel = CancellationToken::new();
+        self.tool_jobs.insert(tool, cancel.clone());
+        let info = self.tool_status.get_mut(tool);
+        info.state = ToolState::Checking;
+        self.emit(Event::ToolsUpdated(self.tool_status.clone()));
+        let config = self.tool_config.clone();
+        let worker_tx = self.worker_tx.clone();
+        let installed_version = if prefer_cache {
+            None
+        } else {
+            self.tool_status.get(tool).version.clone()
+        };
+        tokio::spawn(async move {
+            let result = run_tool_job(
+                &config,
+                tool,
+                installed_version,
+                prefer_cache,
+                cancel,
+                worker_tx.clone(),
+            )
+            .await;
+            let _ = worker_tx.send(WorkerMsg::ToolFinished { tool, result });
+        });
+    }
+
+    fn handle_tool_detected(
+        &mut self,
+        tool: ToolKind,
+        path: Option<PathBuf>,
+        version: Option<String>,
+    ) {
+        let active = self.tool_jobs.contains_key(&tool);
+        let missing = path.is_none();
+        let info = self.tool_status.get_mut(tool);
+        info.path = path;
+        info.version = version;
+        if !active {
+            info.state = if missing {
+                ToolState::Missing
+            } else {
+                ToolState::Ready
+            };
+        }
+        self.emit(Event::ToolsUpdated(self.tool_status.clone()));
+        if !active && missing && tool.is_managed() && self.tool_config.auto_install {
+            self.start_tool_job(tool, true);
+        }
+    }
+
+    fn handle_tool_state(&mut self, tool: ToolKind, state: ToolState) {
+        self.tool_status.get_mut(tool).state = state;
+        self.emit(Event::ToolsUpdated(self.tool_status.clone()));
+    }
+
+    fn handle_tool_finished(&mut self, tool: ToolKind, result: Result<ToolJobOutcome, TaskError>) {
+        self.tool_jobs.remove(&tool);
+        let info = self.tool_status.get_mut(tool);
+        match result {
+            Ok(ToolJobOutcome::Installed { path, version }) => {
+                info.path = Some(path);
+                info.version = Some(version);
+                info.state = ToolState::Ready;
+            }
+            Ok(ToolJobOutcome::UpToDate) => {
+                info.state = ToolState::UpToDate;
+            }
+            Err(error) if error.code == ErrorCode::Cancelled => {
+                info.state = if info.path.is_some() {
+                    ToolState::Ready
+                } else {
+                    ToolState::Missing
+                };
+            }
+            Err(error) => {
+                warn!(tool = tool.id(), "tool update failed: {error}");
+                info.state = ToolState::Failed(error);
+            }
+        }
+        self.emit(Event::ToolsUpdated(self.tool_status.clone()));
+    }
+
     fn dispatch_queued(&mut self) {
         let limit = self.settings.max_concurrent.max(1) as usize;
         loop {
@@ -535,6 +700,13 @@ impl Manager {
             WorkerMsg::Preview { request_id, result } => {
                 self.handle_preview_result(request_id, result)
             }
+            WorkerMsg::ToolDetected {
+                tool,
+                path,
+                version,
+            } => self.handle_tool_detected(tool, path, version),
+            WorkerMsg::ToolState { tool, state } => self.handle_tool_state(tool, state),
+            WorkerMsg::ToolFinished { tool, result } => self.handle_tool_finished(tool, result),
         }
     }
 
@@ -927,6 +1099,48 @@ async fn run_worker(
     let _ = msg_tx.send(WorkerMsg::Finished(id, result));
 }
 
+async fn run_tool_job(
+    config: &ToolConfig,
+    tool: ToolKind,
+    installed_version: Option<String>,
+    prefer_cache: bool,
+    cancel: CancellationToken,
+    worker_tx: mpsc::UnboundedSender<WorkerMsg>,
+) -> Result<ToolJobOutcome, TaskError> {
+    let release = if prefer_cache {
+        match load_cached_release(config, tool) {
+            Some(release) => release,
+            None => update::fetch_latest_release(config, tool, &cancel).await?,
+        }
+    } else {
+        update::fetch_latest_release(config, tool, &cancel).await?
+    };
+    if let Some(local) = installed_version.as_deref()
+        && !update::remote_is_newer(&release.version, local)
+    {
+        return Ok(ToolJobOutcome::UpToDate);
+    }
+    let progress_tx = worker_tx.clone();
+    let path = update::download_and_install(config, tool, &release, &cancel, |progress| {
+        let state = match progress {
+            ToolDownloadProgress::Downloading {
+                done_bytes,
+                total_bytes,
+            } => ToolState::Downloading {
+                done_bytes,
+                total_bytes,
+            },
+            ToolDownloadProgress::Verifying => ToolState::Verifying,
+        };
+        let _ = progress_tx.send(WorkerMsg::ToolState { tool, state });
+    })
+    .await?;
+    Ok(ToolJobOutcome::Installed {
+        path,
+        version: release.version,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,6 +1351,11 @@ mod tests {
             .expect("timed out waiting for condition");
     }
 
+    fn test_tool_config(label: &str) -> ToolConfig {
+        let dir = temp_path(&format!("tools-{label}"));
+        ToolConfig::test(dir.join("tools"), dir.join("cache"))
+    }
+
     fn spawn(
         fake: &Arc<FakeEngine>,
         settings: Settings,
@@ -1149,7 +1368,8 @@ mod tests {
             fake.clone(),
             fake.clone(),
         ));
-        spawn_manager(db, settings, config_path, registry, auto_start)
+        let tool_config = test_tool_config("spawn");
+        spawn_manager_with_tools(db, settings, config_path, registry, auto_start, tool_config)
     }
 
     #[tokio::test]
@@ -1533,7 +1753,9 @@ mod tests {
             fake.clone(),
             fake.clone(),
         ));
-        let mut handle = spawn_manager(db, test_settings(), None, registry, false);
+        let tool_config = test_tool_config("recover");
+        let mut handle =
+            spawn_manager_with_tools(db, test_settings(), None, registry, false, tool_config);
         let snapshot = wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
         let Event::Snapshot(tasks) = snapshot else {
             unreachable!()
@@ -1592,7 +1814,9 @@ mod tests {
             fake.clone(),
             fake.clone(),
         ));
-        let mut handle = spawn_manager(db, test_settings(), None, registry, true);
+        let tool_config = test_tool_config("persist");
+        let mut handle =
+            spawn_manager_with_tools(db, test_settings(), None, registry, true, tool_config);
         wait_event(&mut handle.events, |ev| matches!(ev, Event::Snapshot(_))).await;
         handle
             .commands
@@ -1898,6 +2122,455 @@ mod tests {
         // Closing the UI channel cleans up cached preview files.
         drop(handle.commands);
         wait_until(|| !thumbnail.exists()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use sha2::{Digest, Sha256};
+
+    fn sha256_hex(payload: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let digest = hasher.finalize();
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    struct ToolReleaseServer {
+        base: String,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ToolReleaseServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn spawn_tool_release_server<F>(handler: F) -> ToolReleaseServer
+    where
+        F: Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static,
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(handler);
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let handler = handler.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 1024];
+                            loop {
+                                match std::io::Read::read(&mut stream, &mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&buf);
+                            let path = head
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            handler(path, &mut stream);
+                            let _ = std::io::Write::flush(&mut stream);
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        ToolReleaseServer {
+            base: format!("http://{addr}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn write_http(stream: &mut std::net::TcpStream, content_type: &str, body: &[u8]) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = std::io::Write::write_all(stream, head.as_bytes());
+        let _ = std::io::Write::write_all(stream, body);
+    }
+
+    fn release_body(tag: &str, asset_name: &str, asset_url: &str, hash: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "tag_name": tag,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": asset_url,
+                "digest": format!("sha256:{hash}"),
+            }],
+        }))
+        .expect("json")
+    }
+
+    fn spawn_tool_server(
+        yt_payload: Vec<u8>,
+        yt_hash: String,
+        gallery_payload: Vec<u8>,
+        gallery_hash: String,
+    ) -> ToolReleaseServer {
+        let yt_asset = update::asset_name(ToolKind::YtDlp)
+            .expect("yt asset")
+            .to_string();
+        let gallery_asset = update::asset_name(ToolKind::GalleryDl)
+            .expect("gallery asset")
+            .to_string();
+        let base_holder = Arc::new(Mutex::new(String::new()));
+        let base_for_handler = base_holder.clone();
+        let server = spawn_tool_release_server(move |path, stream| {
+            let base = base_for_handler.lock().unwrap().clone();
+            if path == "/yt-dlp" {
+                let url = format!("{base}/{yt_asset}");
+                write_http(
+                    stream,
+                    "application/json",
+                    &release_body("v2.0.0", &yt_asset, &url, &yt_hash),
+                );
+            } else if path == "/gallery-dl" {
+                let url = format!("{base}/{gallery_asset}");
+                write_http(
+                    stream,
+                    "application/json",
+                    &release_body("v3.0.0", &gallery_asset, &url, &gallery_hash),
+                );
+            } else if path == format!("/{yt_asset}") {
+                write_http(stream, "application/octet-stream", &yt_payload);
+            } else if path == format!("/{gallery_asset}") {
+                write_http(stream, "application/octet-stream", &gallery_payload);
+            } else {
+                write_http(stream, "text/plain", b"not found");
+            }
+        });
+        *base_holder.lock().unwrap() = server.base.clone();
+        server
+    }
+
+    async fn wait_tools_status(
+        events: &mut EventReceiver,
+        mut predicate: impl FnMut(&ToolStatus) -> bool,
+    ) -> ToolStatus {
+        let wait = async {
+            loop {
+                match events.recv().await {
+                    Some(Event::ToolsUpdated(status)) if predicate(&status) => return status,
+                    Some(_) => continue,
+                    None => panic!("event channel closed"),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("timed out waiting for tools status")
+    }
+
+    fn spawn_with_tools_server(
+        server: &ToolReleaseServer,
+        tools_dir: &Path,
+        cache_dir: &Path,
+        auto_install: bool,
+    ) -> ManagerHandle {
+        let fake = Arc::new(FakeEngine::new());
+        let registry = Arc::new(EngineRegistry::new(
+            fake.clone(),
+            fake.clone(),
+            fake.clone(),
+        ));
+        let db = Database::open_in_memory().expect("db");
+        let mut config = ToolConfig::test(tools_dir.to_path_buf(), cache_dir.to_path_buf());
+        config.auto_install = auto_install;
+        config.sources = crate::tools::update::ToolSources::for_test(&server.base);
+        spawn_manager_with_tools(db, test_settings(), None, registry, false, config)
+    }
+
+    fn temp_tool_names(dir: &Path, target: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read tools dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path != target)
+            .map(|path| path.display().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tools_auto_install_missing_from_official_release() {
+        let yt_payload = b"yt-dlp-new".to_vec();
+        let gallery_payload = b"gallery-dl-new".to_vec();
+        let server = spawn_tool_server(
+            yt_payload.clone(),
+            sha256_hex(&yt_payload),
+            gallery_payload.clone(),
+            sha256_hex(&gallery_payload),
+        );
+        let dir = temp_path("tool-auto");
+        let tools_dir = dir.join("tools");
+        let mut handle = spawn_with_tools_server(&server, &tools_dir, &dir.join("cache"), true);
+        let status = wait_tools_status(&mut handle.events, |status| {
+            status.ffmpeg.state != ToolState::Detecting
+                && status.yt_dlp.state == ToolState::Ready
+                && status.gallery_dl.state == ToolState::Ready
+        })
+        .await;
+        assert_eq!(status.ffmpeg.state, ToolState::Missing);
+        assert_eq!(status.yt_dlp.version.as_deref(), Some("2.0.0"));
+        assert_eq!(status.gallery_dl.version.as_deref(), Some("3.0.0"));
+        let yt_path = tools_dir.join(ToolKind::YtDlp.binary_name());
+        let gallery_path = tools_dir.join(ToolKind::GalleryDl.binary_name());
+        assert_eq!(status.yt_dlp.path.as_deref(), Some(yt_path.as_path()));
+        assert_eq!(
+            status.gallery_dl.path.as_deref(),
+            Some(gallery_path.as_path())
+        );
+        assert_eq!(std::fs::read(&yt_path).expect("yt installed"), yt_payload);
+        assert_eq!(
+            std::fs::read(&gallery_path).expect("gallery installed"),
+            gallery_payload
+        );
+        assert!(
+            temp_tool_names(&tools_dir, &yt_path)
+                .iter()
+                .all(|name| name.ends_with(ToolKind::GalleryDl.binary_name()))
+        );
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_tool_update_replaces_old_binary() {
+        let old = b"old-binary".to_vec();
+        let new_payload = b"yt-dlp-new".to_vec();
+        let gallery_payload = b"gallery-dl-new".to_vec();
+        let server = spawn_tool_server(
+            new_payload.clone(),
+            sha256_hex(&new_payload),
+            gallery_payload.clone(),
+            sha256_hex(&gallery_payload),
+        );
+        let dir = temp_path("tool-update");
+        let tools_dir = dir.join("tools");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        let target = tools_dir.join(ToolKind::YtDlp.binary_name());
+        std::fs::write(&target, &old).expect("write old");
+        let mut handle = spawn_with_tools_server(&server, &tools_dir, &dir.join("cache"), false);
+        wait_tools_status(&mut handle.events, |status| {
+            status.ffmpeg.state != ToolState::Detecting
+                && status.yt_dlp.state == ToolState::Ready
+                && status.gallery_dl.state != ToolState::Detecting
+        })
+        .await;
+        handle
+            .commands
+            .send(Command::UpdateTool(ToolKind::YtDlp))
+            .expect("update command");
+        let status = wait_tools_status(&mut handle.events, |status| {
+            status.yt_dlp.state == ToolState::Ready
+                && status.yt_dlp.version.as_deref() == Some("2.0.0")
+        })
+        .await;
+        assert_eq!(status.yt_dlp.path.as_deref(), Some(target.as_path()));
+        assert_eq!(std::fs::read(&target).expect("new installed"), new_payload);
+        assert!(
+            temp_tool_names(&tools_dir, &target)
+                .iter()
+                .all(|name| name.ends_with(ToolKind::GalleryDl.binary_name()))
+        );
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_update_keeps_old_tool_and_reports_checksum_error() {
+        let old = b"old-binary".to_vec();
+        let new_payload = b"tampered-binary".to_vec();
+        let gallery_payload = b"gallery-dl-new".to_vec();
+        let server = spawn_tool_server(
+            new_payload,
+            sha256_hex(b"different-payload"),
+            gallery_payload.clone(),
+            sha256_hex(&gallery_payload),
+        );
+        let dir = temp_path("tool-bad-hash");
+        let tools_dir = dir.join("tools");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        let target = tools_dir.join(ToolKind::YtDlp.binary_name());
+        std::fs::write(&target, &old).expect("write old");
+        let mut handle = spawn_with_tools_server(&server, &tools_dir, &dir.join("cache"), false);
+        wait_tools_status(&mut handle.events, |status| {
+            status.ffmpeg.state != ToolState::Detecting
+                && status.yt_dlp.state == ToolState::Ready
+                && status.gallery_dl.state != ToolState::Detecting
+        })
+        .await;
+        handle
+            .commands
+            .send(Command::UpdateTool(ToolKind::YtDlp))
+            .expect("update command");
+        let status = wait_tools_status(&mut handle.events, |status| {
+            matches!(&status.yt_dlp.state, ToolState::Failed(error) if error.code == ErrorCode::ToolChecksum)
+        })
+        .await;
+        assert_eq!(status.yt_dlp.path.as_deref(), Some(target.as_path()));
+        assert_eq!(std::fs::read(&target).expect("old intact"), old);
+        assert!(
+            temp_tool_names(&tools_dir, &target)
+                .iter()
+                .all(|name| name.ends_with(ToolKind::GalleryDl.binary_name()))
+        );
+        // Retrying is allowed and produces a fresh attempt.
+        handle
+            .commands
+            .send(Command::UpdateTool(ToolKind::YtDlp))
+            .expect("retry command");
+        wait_tools_status(&mut handle.events, |status| {
+            matches!(status.yt_dlp.state, ToolState::Checking)
+        })
+        .await;
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn one_tool_can_fail_while_the_other_installs() {
+        let old_gallery = b"old-gallery".to_vec();
+        let yt_payload = b"yt-dlp-new".to_vec();
+        let bad_gallery = b"bad-gallery".to_vec();
+        let server = spawn_tool_server(
+            yt_payload.clone(),
+            sha256_hex(&yt_payload),
+            bad_gallery,
+            sha256_hex(b"unrelated"),
+        );
+        let dir = temp_path("tool-partial");
+        let tools_dir = dir.join("tools");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        let gallery_target = tools_dir.join(ToolKind::GalleryDl.binary_name());
+        std::fs::write(&gallery_target, &old_gallery).expect("write old gallery");
+        let mut handle = spawn_with_tools_server(&server, &tools_dir, &dir.join("cache"), false);
+        wait_tools_status(&mut handle.events, |status| {
+            status.ffmpeg.state != ToolState::Detecting
+                && status.yt_dlp.state != ToolState::Detecting
+                && status.gallery_dl.state == ToolState::Ready
+        })
+        .await;
+        handle
+            .commands
+            .send(Command::UpdateTool(ToolKind::YtDlp))
+            .expect("update yt");
+        handle
+            .commands
+            .send(Command::UpdateTool(ToolKind::GalleryDl))
+            .expect("update gallery");
+        let status = wait_tools_status(&mut handle.events, |status| {
+            status.yt_dlp.state == ToolState::Ready
+                && status.yt_dlp.version.as_deref() == Some("2.0.0")
+                && matches!(&status.gallery_dl.state, ToolState::Failed(error) if error.code == ErrorCode::ToolChecksum)
+        })
+        .await;
+        let yt_target = tools_dir.join(ToolKind::YtDlp.binary_name());
+        assert_eq!(status.yt_dlp.path.as_deref(), Some(yt_target.as_path()));
+        assert_eq!(std::fs::read(&yt_target).expect("yt installed"), yt_payload);
+        assert_eq!(
+            std::fs::read(&gallery_target).expect("gallery intact"),
+            old_gallery
+        );
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_tool_update_cleans_temp_file_and_restores_ready() {
+        let old = b"old-binary".to_vec();
+        let yt_asset = update::asset_name(ToolKind::YtDlp)
+            .expect("yt asset")
+            .to_string();
+        let yt_asset_server = yt_asset.clone();
+        let base_holder = Arc::new(Mutex::new(String::new()));
+        let base_for_handler = base_holder.clone();
+        let server = spawn_tool_release_server(move |path, stream| {
+            let base = base_for_handler.lock().unwrap().clone();
+            if path == "/yt-dlp" {
+                let url = format!("{base}/{yt_asset_server}");
+                let body = release_body("v2.0.0", &yt_asset_server, &url, &"a".repeat(64));
+                write_http(stream, "application/json", &body);
+            } else if path == format!("/{yt_asset_server}") {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                if std::io::Write::write_all(stream, head.as_bytes()).is_err() {
+                    return;
+                }
+                let chunk = [3u8; 4096];
+                for _ in 0..256 {
+                    if std::io::Write::write_all(stream, &chunk).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            } else {
+                write_http(stream, "text/plain", b"not found");
+            }
+        });
+        *base_holder.lock().unwrap() = server.base.clone();
+        let dir = temp_path("tool-cancel");
+        let tools_dir = dir.join("tools");
+        std::fs::create_dir_all(&tools_dir).expect("tools dir");
+        let target = tools_dir.join(ToolKind::YtDlp.binary_name());
+        std::fs::write(&target, &old).expect("write old");
+        let mut handle = spawn_with_tools_server(&server, &tools_dir, &dir.join("cache"), false);
+        wait_tools_status(&mut handle.events, |status| {
+            status.ffmpeg.state != ToolState::Detecting
+                && status.yt_dlp.state == ToolState::Ready
+                && status.gallery_dl.state != ToolState::Detecting
+        })
+        .await;
+        handle
+            .commands
+            .send(Command::UpdateTool(ToolKind::YtDlp))
+            .expect("update command");
+        wait_tools_status(&mut handle.events, |status| {
+            matches!(
+                status.yt_dlp.state,
+                ToolState::Downloading { done_bytes, .. } if done_bytes > 0
+            )
+        })
+        .await;
+        handle
+            .commands
+            .send(Command::CancelTool(ToolKind::YtDlp))
+            .expect("cancel command");
+        let status = wait_tools_status(&mut handle.events, |status| {
+            status.yt_dlp.state == ToolState::Ready
+        })
+        .await;
+        assert_eq!(status.yt_dlp.path.as_deref(), Some(target.as_path()));
+        assert_eq!(std::fs::read(&target).expect("old intact"), old);
+        assert!(
+            temp_tool_names(&tools_dir, &target)
+                .iter()
+                .all(|name| name.ends_with(ToolKind::GalleryDl.binary_name()))
+        );
+        drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
